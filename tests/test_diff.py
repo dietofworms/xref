@@ -152,6 +152,24 @@ def test_column_change_in_the_latest_version_hits_both_kinds_of_ref() -> None:
     assert change.affects("tiers", 1, pinned=False)
 
 
+def test_refs_by_name_are_hit_whatever_version_they_last_resolved_to() -> None:
+    # The consumer last built when v1 was latest (or the model was unversioned);
+    # v2 is latest now and loses a column, so its refs by name break on resync.
+    old = [
+        _versioned(1, 2, [("id", "integer"), ("tier", "text")]),
+        _versioned(2, 2, [("id", "integer"), ("tier", "text")]),
+    ]
+    new = [
+        _versioned(1, 2, [("id", "integer"), ("tier", "text")]),
+        _versioned(2, 2, [("id", "integer")]),
+    ]
+    (change,) = _diff(old, new)
+    assert change.target == "tiers (v2)"
+    assert change.affects("tiers", 1, pinned=False)
+    assert change.affects("tiers", None, pinned=False)
+    assert not change.affects("tiers", 1, pinned=True)
+
+
 def test_becoming_versioned_keeps_refs_by_name_working() -> None:
     old = [model_node("tiers", columns=[("id", "integer")])]
     new = [_versioned(1, 1, [("id", "integer")])]

@@ -48,7 +48,9 @@ class Change:
         """Whether a consumer ref to `name`, resolved to `version`, is hit by this change."""
         if name != self.model or not (self.pinned if pinned else self.by_name):
             return False
-        return self.version is None or str(version) == str(self.version)
+        # A ref without `v=` resolves to the latest version at every build, so it
+        # is hit whichever version it resolved to when the consumer last reported.
+        return self.version is None or not pinned or str(version) == str(self.version)
 
 
 def diff_published(
