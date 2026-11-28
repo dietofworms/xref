@@ -1,0 +1,9 @@
+# The scenario harness sets XREF_SCENARIO_DB to a DuckDB file per test.
+finance:
+  target: prod
+  outputs:
+    prod:
+      type: duckdb
+      path: "{{ env_var('XREF_SCENARIO_DB') }}"
+      schema: finance
+      threads: 1
