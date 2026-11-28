@@ -55,6 +55,17 @@ class Config(BaseModel):
             return value
         return [{"name": v} if isinstance(v, str) else v for v in items]
 
+    @field_validator("environments")
+    @classmethod
+    def _routes_not_empty(cls, value: dict[str, list[str]]) -> dict[str, list[str]]:
+        empty = sorted(env for env, route in value.items() if not route)
+        if empty:
+            raise ValueError(
+                f"environments.{empty[0]} lists no upstream environments to read; "
+                "give at least one, like [staging, prod]"
+            )
+        return value
+
     @field_validator("mesh_dir")
     @classmethod
     def _mesh_dir_inside_project(cls, value: str) -> str:

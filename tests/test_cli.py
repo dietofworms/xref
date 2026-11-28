@@ -120,6 +120,39 @@ def test_sync_removes_packages_dropped_from_config(tmp_path: Path) -> None:
     assert packages == {"packages": [{"local": ".xref/finance"}]}
 
 
+def test_sync_removes_packages_left_under_an_old_mesh_dir(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path, "core")), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+
+    (consumer / "xref.yml").write_text(f"store: {store}\nprojects: [core]\nmesh_dir: vendor/xref\n")
+    out = _run("sync", "--project-dir", str(consumer))
+    assert "Removed old stub package .xref/core" in out
+    assert "no longer in xref.yml" not in out
+    assert not (consumer / ".xref" / "core").exists()
+    assert (consumer / "vendor" / "xref" / "core" / "models" / "orders.sql").exists()
+    packages = yaml.safe_load((consumer / "packages.yml").read_text())
+    # Two entries for one package name would make `dbt deps` fail.
+    assert packages == {"packages": [{"local": "vendor/xref/core"}]}
+
+
+def test_sync_leaves_other_local_packages_alone(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path, "core")), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    (consumer / "vendor" / "utils").mkdir(parents=True)
+    (consumer / "packages.yml").write_text(
+        "packages:\n  - local: vendor/utils\n  - local: ../shared\n"
+    )
+    _run("sync", "--project-dir", str(consumer))
+    _run("sync", "--project-dir", str(consumer))
+    packages = yaml.safe_load((consumer / "packages.yml").read_text())
+    assert {"local": "vendor/utils"} in packages["packages"]
+    assert {"local": "../shared"} in packages["packages"]
+    assert (consumer / "vendor" / "utils").exists()
+
+
 def test_sync_will_not_overwrite_a_folder_it_did_not_create(tmp_path: Path) -> None:
     store = tmp_path / "store"
     _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))

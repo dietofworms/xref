@@ -7,7 +7,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -17,7 +17,7 @@ from xref.config import Config
 from xref.diff import Change, diff_published
 from xref.errors import XrefError
 from xref.manifest import load_manifest
-from xref.packages import ensure_local_packages, remove_local_packages
+from xref.packages import ensure_local_packages, local_package_paths, remove_local_packages
 from xref.published import PublishedManifest, from_manifest, parse_published
 from xref.store import ManifestStore, history_key, manifest_key, usage_key
 from xref.stubs import render_stub_package
@@ -176,6 +176,9 @@ class SyncResult:
     packages_file: Path | None
     packages_added: list[str]
     removed: list[str] = field(default_factory=list[str])
+    """Upstreams no longer in xref.yml whose stub packages were deleted."""
+    relocated: list[str] = field(default_factory=list[str])
+    """Old stub package folders deleted because `mesh_dir` changed."""
 
 
 def sync(project_dir: Path, config: Config, store: ManifestStore, environment: str) -> SyncResult:
@@ -209,14 +212,15 @@ def sync(project_dir: Path, config: Config, store: ManifestStore, environment: s
     for project in synced:
         _write_package(project.package_dir, project.published, project.source)
 
-    removed = _remove_stale(project_dir, mesh_dir, {u.name for u in config.projects})
     rel_paths = [p.package_dir.relative_to(project_dir).as_posix() for p in synced]
+    removed, relocated = _remove_stale(project_dir, mesh_dir, set(rel_paths))
     packages_path, added = ensure_local_packages(project_dir, rel_paths)
     return SyncResult(
         projects=synced,
         packages_file=packages_path,
         packages_added=added,
         removed=removed,
+        relocated=relocated,
     )
 
 
@@ -267,20 +271,40 @@ def _write_package(package_dir: Path, published: PublishedManifest, source: str)
         raise
 
 
-def _remove_stale(project_dir: Path, mesh_dir: Path, keep: set[str]) -> list[str]:
-    """Delete stub packages for projects no longer in xref.yml, and their packages entries."""
-    if not mesh_dir.exists():
-        return []
-    stale = [
-        child
-        for child in sorted(mesh_dir.iterdir())
-        if child.is_dir() and child.name not in keep and (child / MARKER_FILE).exists()
-    ]
+def _remove_stale(project_dir: Path, mesh_dir: Path, keep: set[str]) -> tuple[list[str], list[str]]:
+    """Delete xref stub packages that are not in `keep` (paths relative to the project),
+    and their packages entries.
+
+    Looks in `mesh_dir` and at every `local:` entry in the packages file, so a
+    package left under an old `mesh_dir` goes too; otherwise dbt deps would see
+    two packages with the same name. Returns (upstream names dropped from
+    xref.yml, old package paths moved by a `mesh_dir` change).
+    """
+    root = project_dir.resolve()
+    # Resolved folder -> its path relative to the project, as written in packages.
+    candidates: dict[Path, str] = {}
+    for rel in local_package_paths(project_dir):
+        resolved = (project_dir / rel).resolve()
+        if resolved.is_relative_to(root) and resolved != root:
+            candidates[resolved] = rel
+    if mesh_dir.exists():
+        for child in mesh_dir.iterdir():
+            if child.is_dir():
+                candidates.setdefault(child.resolve(), child.relative_to(project_dir).as_posix())
+    keep_resolved = {(project_dir / k).resolve() for k in keep}
+    stale = sorted(
+        (rel, path)
+        for path, rel in candidates.items()
+        if path not in keep_resolved and (path / MARKER_FILE).exists()
+    )
     # Remove the packages entries first: if that fails, the folders stay and dbt deps still works.
-    remove_local_packages(project_dir, [c.relative_to(project_dir).as_posix() for c in stale])
-    for child in stale:
-        shutil.rmtree(child)
-    return [c.name for c in stale]
+    remove_local_packages(project_dir, [rel for rel, _ in stale])
+    for _, path in stale:
+        shutil.rmtree(path)
+    kept_names = {PurePosixPath(k).name for k in keep}
+    removed = sorted(path.name for _, path in stale if path.name not in kept_names)
+    relocated = [rel for rel, path in stale if path.name in kept_names]
+    return removed, relocated
 
 
 def own_project_name(project_dir: Path) -> str | None:
