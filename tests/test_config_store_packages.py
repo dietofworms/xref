@@ -44,6 +44,12 @@ def test_mesh_dir_must_stay_inside_project(tmp_path: Path, mesh_dir: str) -> Non
         load_config(tmp_path)
 
 
+def test_empty_environment_route_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "xref.yml").write_text("environments:\n  prod: [prod]\n  dev: []\n")
+    with pytest.raises(XrefError, match=r"environments\.dev lists no upstream environments"):
+        load_config(tmp_path)
+
+
 @pytest.mark.parametrize(
     ("environments", "upstream", "env", "expected"),
     [

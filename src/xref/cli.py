@@ -155,6 +155,8 @@ def sync_command(
         )
     for name in result.removed:
         typer.echo(f"Removed stub package for {name}, which is no longer in xref.yml")
+    for path in result.relocated:
+        typer.echo(f"Removed old stub package {path}, outside mesh_dir {config.mesh_dir}")
     if result.packages_added and result.packages_file is not None:
         typer.echo(
             f"Added {', '.join(result.packages_added)} to {result.packages_file.name}; run `dbt deps` next."

@@ -73,6 +73,14 @@ def ensure_local_packages(project_dir: Path, local_paths: list[str]) -> tuple[Pa
     return path, missing
 
 
+def local_package_paths(project_dir: Path) -> set[str]:
+    """The `local:` paths in the packages file, normalised (no `./`, no trailing `/`)."""
+    path = packages_file(project_dir)
+    if not path.exists():
+        return set()
+    return _existing_local_paths(path.read_text(encoding="utf-8"), path)
+
+
 def remove_local_packages(project_dir: Path, local_paths: list[str]) -> list[str]:
     """Remove single-line `- local: <path>` entries. Returns the paths removed.
 
