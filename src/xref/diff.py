@@ -11,6 +11,7 @@ consumers resync before every build.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
@@ -214,8 +215,13 @@ def _columns(columns: list[PublishedColumn]) -> dict[str, PublishedColumn]:
     return {c.name.lower(): c for c in columns}
 
 
+_PUNCTUATION_SPACE = re.compile(r"\s*([(),<>\[\]])\s*")
+
+
 def _type(data_type: str) -> str:
-    return " ".join(data_type.lower().split())
+    # `decimal(12, 2)` and `DECIMAL(12,2)` are the same type; `double precision` keeps its space.
+    spaced = " ".join(data_type.lower().split())
+    return _PUNCTUATION_SPACE.sub(r"\1", spaced)
 
 
 def _label(version: ModelVersion | None) -> str:

@@ -52,6 +52,14 @@ def test_column_changes() -> None:
     assert _messages(changes, Severity.CHANGE) == ["orders: column note added"]
 
 
+def test_type_spelling_differences_are_not_breaking() -> None:
+    old = model_node("orders", columns=[("amt", "decimal(12, 2)"), ("x", "double precision")])
+    new = model_node("orders", columns=[("amt", "DECIMAL(12,2)"), ("x", "Double  Precision")])
+    assert _diff([old], [new]) == []
+    changed = model_node("orders", columns=[("amt", "decimal(12,3)"), ("x", "double precision")])
+    assert has_breaking(_diff([old], [changed]))
+
+
 def test_undocumented_types_and_columns_are_not_breaking() -> None:
     old = model_node("orders", columns=[("id", None), ("amt", "int")])
     new = model_node("orders", columns=[("id", "integer"), ("amt", None)])
