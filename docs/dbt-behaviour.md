@@ -47,8 +47,30 @@ The stub-package design works on dbt v2 with no hook into the engine.
    `versions`, `latest_version` and `deprecation_date` in the YAML. dbt then handles
    deprecation warnings itself.
 
+## Later findings (dbt-oss 2.0.11, 2026-11-28)
+
+From `tests/scenario/test_topologies.py` and `test_edge_cases.py`:
+
+- **Ephemeral CTE names ignore the package.** dbt names the CTE `__dbt__cte__<alias>`, so a
+  query that refs two same-named ephemeral models (two upstreams' `dim_customers`, or a
+  consumer's own ephemeral model and a stub) got one CTE, and both refs silently read the
+  first. Stubs now set `alias='<project>__<model>'` to keep the CTE names apart.
+- **Separate DuckDB files work** with `attach:` in the consumer's profile (`path`, `alias`,
+  `read_only`, `type`), the same shape as dbt-duckdb 1.x. The alias must match the database
+  name in the producer's `relation_name` (its file name). Without the attach, sync, deps and
+  compile pass and the build fails in the warehouse (`Catalog Error: ... schema "core_wh.core"
+  does not exist`).
+- A DuckDB file named like one of its schemas (`core.duckdb` with schema `core`) breaks the
+  producer's own views: `Ambiguous reference to catalog or schema "core"`.
+- Stubs show as `no-op` in the console, but `run_results.json` records them as `skipped`.
+- Float and string versions: dbt writes `v: 1.5` as the string `"1.5"`, keeps `"1.50"` as a
+  different version, and replaces the dot in the relation (`fv_v1_5`). A version `"01"` gets
+  `version: 1` but unique id `fv.v01`, so consumers must ref it as `v=1`.
+- A one-argument ref to a name two packages define fails at parse: `Found ambiguous
+  ref('dim_customers') pointing to multiple nodes`.
+
 ## Not tested
 
 - Query performance of the ephemeral CTE on a real warehouse (DuckDB tells us nothing).
-- Separate databases for producer and consumer (both share one DuckDB file here).
+- Separate databases on a warehouse other than DuckDB.
 - Versioned relations in the producer itself (only the stub side was tested).

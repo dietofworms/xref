@@ -1,0 +1,9 @@
+name: campaigns
+version: "1.0.0"
+profile: campaigns
+
+model-paths: ["models"]
+
+models:
+  campaigns:
+    +materialized: table

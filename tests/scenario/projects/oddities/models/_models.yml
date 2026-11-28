@@ -1,0 +1,70 @@
+models:
+  - name: aliased
+    description: Custom alias and schema.
+    config: {access: public}
+    columns:
+      - {name: id, data_type: integer}
+  - name: MixedCase
+    description: Mixed-case model and quoted, reserved-word columns.
+    config: {access: public}
+    columns:
+      - {name: Id, data_type: integer}
+      - {name: select, data_type: varchar}
+      - {name: Order Total, data_type: integer}
+  - name: order
+    config: {access: public}
+    columns:
+      - {name: id, data_type: integer}
+  - name: ref
+    config: {access: public}
+    columns:
+      - {name: id, data_type: integer}
+  - name: config
+    config: {access: public}
+    columns:
+      - {name: id, data_type: integer}
+  - name: eph
+    description: Public but ephemeral; there is no relation to publish.
+    config: {access: public}
+  - name: undocumented
+    config: {access: public}
+  - name: a_view
+    config: {access: public}
+    columns:
+      - {name: id, data_type: integer}
+  - name: events
+    description: Incremental.
+    config: {access: public}
+    columns:
+      - {name: id, data_type: integer}
+      - {name: label, data_type: varchar}
+  - name: switched_off
+    config: {access: public, enabled: false}
+  - name: fancy_docs
+    description: "Literal {% raw %}{{ not_jinja }}, {% if %} and {# comment #}{% endraw %} braces { } plus unicode: Café — 顧客 🚀"
+    config: {access: public}
+    columns:
+      - name: id
+        description: "Column with {% raw %}{{ braces }}{% endraw %} and ünïcödé"
+        data_type: integer
+  - name: fv
+    description: Float versions.
+    latest_version: 2
+    config: {access: public}
+    columns:
+      - {name: id, data_type: integer}
+      - {name: label, data_type: varchar}
+    versions:
+      - v: 1.5
+      - v: "1.50"  # a different version from 1.5 to dbt
+      - v: 2
+  - name: sv
+    description: String versions.
+    latest_version: gamma
+    config: {access: public}
+    columns:
+      - {name: id, data_type: integer}
+      - {name: label, data_type: varchar}
+    versions:
+      - v: beta
+      - v: gamma

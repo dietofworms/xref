@@ -1,0 +1,9 @@
+name: finance
+version: "1.0.0"
+profile: finance
+
+model-paths: ["models"]
+
+models:
+  finance:
+    +materialized: table
