@@ -160,12 +160,14 @@ def _parse_model_id(unique_id: str, upstream: str) -> tuple[str, ModelVersion | 
 
 
 def _version(text: str) -> ModelVersion:
-    for convert in (int, float):
-        try:
-            return convert(text)
-        except ValueError:
-            pass
-    return text
+    """The version as dbt wrote it in the unique id. Only plain integers become ints:
+    dbt keeps `1.50` and `1.5` apart (and writes float versions as strings), so
+    converting them would merge two versions into one."""
+    try:
+        number = int(text)
+    except ValueError:
+        return text
+    return number if str(number) == text else text
 
 
 def _pinned(dependent: Dependent, upstream: str, name: str, version: ModelVersion | None) -> bool:
