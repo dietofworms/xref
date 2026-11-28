@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -23,6 +24,10 @@ class ManifestStore(Protocol):
 
     def write(self, key: str, data: bytes) -> None: ...
 
+    def list(self, prefix: str) -> list[str]:
+        """Keys under `prefix/`, sorted. Empty when there are none."""
+        ...
+
     def describe(self, key: str) -> str:
         """A human-readable location for messages."""
         ...
@@ -30,6 +35,27 @@ class ManifestStore(Protocol):
 
 def manifest_key(project: str, environment: str) -> str:
     return f"{project}/{environment}/manifest.json"
+
+
+def history_key(project: str, environment: str, published_at: str) -> str:
+    """Where publish keeps a copy of each manifest. `published_at` is ISO 8601;
+    the key uses a compact UTC form that sorts by time and is safe on any filesystem."""
+    stamp = datetime.fromisoformat(published_at).astimezone(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+    return f"{project}/{environment}/history/{stamp}.json"
+
+
+def consumers_prefix(upstream: str, upstream_environment: str) -> str:
+    return f"{upstream}/{upstream_environment}/consumers"
+
+
+def usage_key(
+    upstream: str, upstream_environment: str, consumer: str, consumer_environment: str
+) -> str:
+    """A consumer's usage report sits under the upstream environment it read, so a
+    producer can list everyone reading its prod manifest with one prefix."""
+    return (
+        f"{consumers_prefix(upstream, upstream_environment)}/{consumer}/{consumer_environment}.json"
+    )
 
 
 class LocalStore:
@@ -70,6 +96,15 @@ class LocalStore:
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise
+
+    def list(self, prefix: str) -> list[str]:
+        base = self._path(prefix)
+        root = self.root.resolve()
+        try:
+            files = [p for p in base.rglob("*") if p.is_file() and not p.name.startswith(".")]
+        except OSError as exc:
+            raise XrefError(f"Could not list {base}: {exc}") from exc
+        return sorted(p.relative_to(root).as_posix() for p in files)
 
     def describe(self, key: str) -> str:
         return str(self.root / key)
@@ -124,6 +159,19 @@ class FsspecStore:
             self._fs.pipe_file(url, data)
         except Exception as exc:
             raise XrefError(f"Could not write {url}: {exc}") from exc
+
+    def list(self, prefix: str) -> list[str]:
+        url = self._url(prefix.rstrip("/"))
+        try:
+            found: list[str] = self._fs.find(url)
+        except FileNotFoundError:
+            return []
+        except Exception as exc:
+            raise XrefError(f"Could not list {url}: {exc}") from exc
+        # fsspec returns paths without the protocol (some with a leading slash).
+        start = f"{self._root.lstrip('/')}/"
+        paths = (p.lstrip("/") for p in found)
+        return sorted(p.removeprefix(start) for p in paths if p.startswith(start))
 
     def describe(self, key: str) -> str:
         return self._url(key)

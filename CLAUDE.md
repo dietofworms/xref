@@ -35,5 +35,7 @@ DuckDB driver from public.cdn.getdbt.com on first use.
 - `src/xref/store.py`: `ManifestStore` protocol; local and fsspec stores.
 - `src/xref/config.py`: `xref.yml`.
 - `src/xref/packages.py`: edits the consumer's packages file as text.
-- `src/xref/operations.py`: publish and sync.
+- `src/xref/diff.py`: classifies changes between two published manifests.
+- `src/xref/usage.py`: consumer usage reports.
+- `src/xref/operations.py`: publish, sync, diff and impact.
 - `src/xref/cli.py`: Typer CLI.
