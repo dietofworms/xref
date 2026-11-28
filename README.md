@@ -10,7 +10,7 @@ with one ephemeral stub per public model:
 
 ```sql
 -- .xref/core_platform/models/dim_customers.sql (generated)
-{{ config(materialized='ephemeral') }}
+{{ config(materialized='ephemeral', alias='core_platform__dim_customers_cea6218a') }}
 select * from "analytics"."core"."dim_customers"
 ```
 
@@ -57,6 +57,13 @@ Publish from every environment consumers should read, for example a staging
 job with `--env staging`. Each publish also keeps a dated copy under
 `<project>/<env>/history/`.
 
+To avoid repeating `--store` in every command, put it in an `xref.yml` next to
+the producer's `dbt_project.yml` (or set `$XREF_STORE`):
+
+```yaml
+store: s3://my-bucket/xref
+```
+
 ## Producer: catch breaking changes in CI
 
 In the producer's pull request job, compare the new build with what consumers
@@ -73,7 +80,7 @@ xref diff --env prod --store s3://my-bucket/xref
 Comparing core_platform with s3://my-bucket/xref/core_platform/prod/manifest.json (built 3h ago)
 Breaking:
   dim_customers: column email removed
-    used by marketing (prod): model.marketing.customer_segments, exposure.marketing.churn
+    used by marketing (prod): exposure.marketing.churn_dashboard, model.marketing.customer_segments
 Other changes:
   dim_customers: column email_address added
 1 breaking change(s). Add a model version instead, or agree the change with the consumers listed.
@@ -137,7 +144,7 @@ The consumer's warehouse credentials need read access to the producer's tables.
 ## Impact: who uses my models
 
 ```
-xref impact dim_customers --env prod
+xref impact dim_customers --env prod --store s3://my-bucket/xref
 ```
 
 lists every consumer project that reported using `dim_customers` from the
@@ -178,7 +185,7 @@ environments:
 | Upstream projects | `projects:` in `xref.yml` | none |
 | Environment routing | `environments:` in `xref.yml` | see above |
 | Stub package folder | `mesh_dir:` in `xref.yml` | `.xref` |
-| Manifest path (publish) | `--manifest` | `target/manifest.json` |
+| Manifest path (publish, diff) | `--manifest` | `target/manifest.json` |
 
 A store is a URL (`s3://`, `gs://`, `az://`, or any fsspec URL) or a directory
 path. Relative paths resolve against `--project-dir`. Publishing needs write
@@ -217,8 +224,12 @@ uv sync
 uv run pytest -m "not dbt"   # unit tests
 uv run pytest -m dbt         # end to end against dbt and DuckDB
 XREF_DBT="uvx --from dbt==2.0.11 dbt" uv run pytest -m dbt   # proprietary dbt
-uv run ruff check . && uv run pyright
+uv run ruff format --check . && uv run ruff check . && uv run pyright
 ```
+
+dbt v2 downloads its DuckDB driver from public.cdn.getdbt.com on first use.
+Without access to that CDN, run `eval "$(scripts/duckdb-adbc-env.sh)"` first to
+use the driver in the `duckdb` Python package (dbt-oss only).
 
 [docs/dbt-behaviour.md](docs/dbt-behaviour.md) records the dbt behaviour the design
 relies on.

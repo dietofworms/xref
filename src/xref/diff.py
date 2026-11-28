@@ -11,6 +11,7 @@ consumers resync before every build.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import date
 from enum import StrEnum
@@ -47,7 +48,9 @@ class Change:
         """Whether a consumer ref to `name`, resolved to `version`, is hit by this change."""
         if name != self.model or not (self.pinned if pinned else self.by_name):
             return False
-        return self.version is None or str(version) == str(self.version)
+        # A ref without `v=` resolves to the latest version at every build, so it
+        # is hit whichever version it resolved to when the consumer last reported.
+        return self.version is None or not pinned or str(version) == str(self.version)
 
 
 def diff_published(
@@ -214,8 +217,23 @@ def _columns(columns: list[PublishedColumn]) -> dict[str, PublishedColumn]:
     return {c.name.lower(): c for c in columns}
 
 
+_PUNCTUATION_SPACE = re.compile(r"\s*([(),<>\[\]])\s*")
+# Quoted identifiers and string literals, kept exactly as written.
+_QUOTED = re.compile(r"(\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'|`[^`]*`)")
+
+
 def _type(data_type: str) -> str:
-    return " ".join(data_type.lower().split())
+    # `decimal(12, 2)` and `DECIMAL(12,2)` are the same type; `double precision` keeps
+    # its space. Inside quotes nothing changes: `STRUCT("a, b" INT)` names field `a, b`.
+    parts = _QUOTED.split(data_type)
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        if i % 2:
+            out.append(part)
+        else:
+            spaced = " ".join(part.lower().split())
+            out.append(_PUNCTUATION_SPACE.sub(r"\1", spaced))
+    return "".join(out)
 
 
 def _label(version: ModelVersion | None) -> str:

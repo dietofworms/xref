@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
@@ -17,7 +18,7 @@ from xref.config import Config
 from xref.diff import Change, diff_published
 from xref.errors import XrefError
 from xref.manifest import load_manifest
-from xref.packages import ensure_local_packages, remove_local_packages
+from xref.packages import ensure_local_packages, local_package_paths, remove_local_packages
 from xref.published import PublishedManifest, from_manifest, parse_published
 from xref.store import ManifestStore, history_key, manifest_key, usage_key
 from xref.stubs import render_stub_package
@@ -108,6 +109,8 @@ class DiffResult:
     consumers: list[UsageReport]
     usage_error: str | None = None
     """Set when consumer usage could not be read (for example, no list permission)."""
+    usage_warnings: list[str] = field(default_factory=list[str])
+    """Consumer reports that were skipped, and why."""
 
     def affected(self, change: Change) -> list[Affected]:
         found: list[Affected] = []
@@ -138,14 +141,16 @@ def diff(
     key = manifest_key(published.project_name, environment)
     location = store.describe(key)
     data = store.read(key)
-    baseline = parse_published(data, location) if data else None
+    # An empty object is a truncated upload, not "nothing published": parse it and fail.
+    baseline = parse_published(data, location) if data is not None else None
     changes = diff_published(baseline, published, now.date()) if baseline else []
 
     consumers: list[UsageReport] = []
+    usage_warnings: list[str] = []
     usage_error: str | None = None
     if changes:
         try:
-            consumers = read_usage(store, published.project_name, environment)
+            consumers, usage_warnings = read_usage(store, published.project_name, environment)
         except XrefError as error:
             usage_error = str(error)
     return DiffResult(
@@ -155,11 +160,15 @@ def diff(
         changes=changes,
         consumers=consumers,
         usage_error=usage_error,
+        usage_warnings=usage_warnings,
     )
 
 
-def impact(store: ManifestStore, project: str, environment: str) -> list[UsageReport]:
-    """Every consumer's latest usage report for `project` in `environment`."""
+def impact(
+    store: ManifestStore, project: str, environment: str
+) -> tuple[list[UsageReport], list[str]]:
+    """Every consumer's latest usage report for `project` in `environment`, with
+    warnings for reports that could not be read."""
     return read_usage(store, project, environment)
 
 
@@ -176,16 +185,31 @@ class SyncResult:
     packages_file: Path | None
     packages_added: list[str]
     removed: list[str] = field(default_factory=list[str])
+    """Upstreams no longer in xref.yml whose stub packages were deleted."""
+    relocated: list[str] = field(default_factory=list[str])
+    """Old stub package folders deleted because `mesh_dir` changed."""
 
 
 def sync(project_dir: Path, config: Config, store: ManifestStore, environment: str) -> SyncResult:
+    mesh_dir = project_dir / config.mesh_dir
     if not config.projects:
+        # Only an explicit `projects: []` removes every upstream. A missing
+        # `projects:` is more likely a broken xref.yml, so refuse before deleting.
+        if "projects" in config.model_fields_set:
+            stale = _stale_packages(project_dir, mesh_dir, set())
+            removed, relocated = _remove_stale(project_dir, stale, set())
+            return SyncResult(
+                projects=[],
+                packages_file=None,
+                packages_added=[],
+                removed=removed,
+                relocated=relocated,
+            )
         raise XrefError(
             f"No upstream projects listed under `projects:` in {project_dir / 'xref.yml'}."
         )
 
     own_name = own_project_name(project_dir)
-    mesh_dir = project_dir / config.mesh_dir
     synced: list[SyncedProject] = []
 
     # Fetch every upstream before writing anything, so one missing manifest
@@ -206,17 +230,31 @@ def sync(project_dir: Path, config: Config, store: ManifestStore, environment: s
             SyncedProject(published=published, source=source, package_dir=mesh_dir / upstream.name)
         )
 
+    rel_paths = [p.package_dir.relative_to(project_dir).as_posix() for p in synced]
+    keep = set(rel_paths)
+    stale = _stale_packages(project_dir, mesh_dir, keep)
+    for rel, old in stale:
+        for project in synced:
+            new = project.package_dir.resolve()
+            if new.is_relative_to(old) or old.is_relative_to(new):
+                raise XrefError(
+                    f"The stub package for {project.published.project_name} would go in "
+                    f"{project.package_dir.relative_to(project_dir).as_posix()}, which overlaps "
+                    f"the old package at {rel}. Pick a mesh_dir outside it, or delete {rel} "
+                    "and its packages entry first."
+                )
+
     for project in synced:
         _write_package(project.package_dir, project.published, project.source)
 
-    removed = _remove_stale(project_dir, mesh_dir, {u.name for u in config.projects})
-    rel_paths = [p.package_dir.relative_to(project_dir).as_posix() for p in synced]
+    removed, relocated = _remove_stale(project_dir, stale, keep)
     packages_path, added = ensure_local_packages(project_dir, rel_paths)
     return SyncResult(
         projects=synced,
         packages_file=packages_path,
         packages_added=added,
         removed=removed,
+        relocated=relocated,
     )
 
 
@@ -248,10 +286,8 @@ def _write_package(package_dir: Path, published: PublishedManifest, source: str)
     # never leaves a half-written package behind.
     staging = Path(tempfile.mkdtemp(dir=package_dir.parent, prefix=f".{package_dir.name}-"))
     try:
-        for rel, content in render_stub_package(published).items():
-            target = staging / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+        # The marker goes first: a staging folder left by a killed sync is then
+        # recognisably xref's, and the next sync can clear it.
         marker: dict[str, Any] = {
             "source": source,
             "environment": published.environment,
@@ -259,28 +295,97 @@ def _write_package(package_dir: Path, published: PublishedManifest, source: str)
             "published_at": published.published_at,
         }
         (staging / MARKER_FILE).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
-        if package_dir.exists():
-            shutil.rmtree(package_dir)
-        staging.rename(package_dir)
+        for rel, content in render_stub_package(published).items():
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        _swap_into_place(staging, package_dir)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
 
 
-def _remove_stale(project_dir: Path, mesh_dir: Path, keep: set[str]) -> list[str]:
-    """Delete stub packages for projects no longer in xref.yml, and their packages entries."""
-    if not mesh_dir.exists():
-        return []
-    stale = [
-        child
-        for child in sorted(mesh_dir.iterdir())
-        if child.is_dir() and child.name not in keep and (child / MARKER_FILE).exists()
-    ]
+def _swap_into_place(staging: Path, package_dir: Path) -> None:
+    """Move the old package aside, the new one in, then delete the old one, so an
+    interruption at any step leaves a complete package (old or new) in place."""
+    if not package_dir.exists():
+        staging.rename(package_dir)
+        return
+    backup = Path(tempfile.mkdtemp(dir=package_dir.parent, prefix=f".{package_dir.name}.old-"))
+    backup.rmdir()
+    try:
+        package_dir.rename(backup)
+        staging.rename(package_dir)
+    except BaseException:
+        if backup.exists() and not package_dir.exists():
+            backup.rename(package_dir)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
+
+
+# `.<project>-<random>` (staging) and `.<project>.old-<random>` (backup), from tempfile.mkdtemp.
+_LEFTOVER = re.compile(r"^\.(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P<old>\.old)?-[a-z0-9_]{8}$")
+
+
+def _stale_packages(project_dir: Path, mesh_dir: Path, keep: set[str]) -> list[tuple[str, Path]]:
+    """xref stub packages not in `keep` (paths relative to the project), as
+    (path as written in packages, resolved folder).
+
+    Looks in `mesh_dir` and at every `local:` entry in the packages file, so a
+    package left under an old `mesh_dir` is found too; otherwise dbt deps would
+    see two packages with the same name. Only folders inside the project that
+    carry xref's marker count, so a symlink out of the project or a folder xref
+    did not write is never touched. Also clears leftovers of a killed sync.
+    """
+    root = project_dir.resolve()
+
+    def owned(path: Path) -> bool:
+        return path.is_relative_to(root) and path != root and (path / MARKER_FILE).is_file()
+
+    # Resolved folder -> its path relative to the project, as written in packages.
+    candidates: dict[Path, str] = {}
+    for rel in local_package_paths(project_dir):
+        candidates[(project_dir / rel).resolve()] = rel
+    if mesh_dir.exists():
+        for child in sorted(mesh_dir.iterdir()):  # a snapshot: restoring renames inside
+            if child.is_symlink() or not child.is_dir():
+                continue
+            resolved = child.resolve()
+            # A sync killed outright (SIGKILL, power loss) can leave its staging or
+            # backup folder behind. Neither is in packages.yml. A backup whose package
+            # is missing is the last good copy, so put it back; otherwise clear it.
+            leftover = _LEFTOVER.match(child.name)
+            if leftover:
+                if owned(resolved):
+                    original = mesh_dir / leftover.group("name")
+                    if leftover.group("old") and not original.exists():
+                        resolved.rename(original)
+                        child, resolved = original, original.resolve()
+                    else:
+                        shutil.rmtree(resolved, ignore_errors=True)
+                        continue
+                else:
+                    continue
+            candidates.setdefault(resolved, child.relative_to(project_dir).as_posix())
+    keep_resolved = {(project_dir / k).resolve() for k in keep}
+    return sorted(
+        (rel, path) for path, rel in candidates.items() if path not in keep_resolved and owned(path)
+    )
+
+
+def _remove_stale(
+    project_dir: Path, stale: list[tuple[str, Path]], keep: set[str]
+) -> tuple[list[str], list[str]]:
+    """Delete stale packages and their packages entries. Returns (upstream names
+    dropped from xref.yml, old package paths moved by a `mesh_dir` change)."""
     # Remove the packages entries first: if that fails, the folders stay and dbt deps still works.
-    remove_local_packages(project_dir, [c.relative_to(project_dir).as_posix() for c in stale])
-    for child in stale:
-        shutil.rmtree(child)
-    return [c.name for c in stale]
+    remove_local_packages(project_dir, [rel for rel, _ in stale])
+    for _, path in stale:
+        shutil.rmtree(path)
+    kept_names = {PurePosixPath(k).name for k in keep}
+    removed = sorted(path.name for _, path in stale if path.name not in kept_names)
+    relocated = [rel for rel, path in stale if path.name in kept_names]
+    return removed, relocated
 
 
 def own_project_name(project_dir: Path) -> str | None:

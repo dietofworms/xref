@@ -52,6 +52,14 @@ def test_column_changes() -> None:
     assert _messages(changes, Severity.CHANGE) == ["orders: column note added"]
 
 
+def test_type_spelling_differences_are_not_breaking() -> None:
+    old = model_node("orders", columns=[("amt", "decimal(12, 2)"), ("x", "double precision")])
+    new = model_node("orders", columns=[("amt", "DECIMAL(12,2)"), ("x", "Double  Precision")])
+    assert _diff([old], [new]) == []
+    changed = model_node("orders", columns=[("amt", "decimal(12,3)"), ("x", "double precision")])
+    assert has_breaking(_diff([old], [changed]))
+
+
 def test_undocumented_types_and_columns_are_not_breaking() -> None:
     old = model_node("orders", columns=[("id", None), ("amt", "int")])
     new = model_node("orders", columns=[("id", "integer"), ("amt", None)])
@@ -144,8 +152,36 @@ def test_column_change_in_the_latest_version_hits_both_kinds_of_ref() -> None:
     assert change.affects("tiers", 1, pinned=False)
 
 
+def test_refs_by_name_are_hit_whatever_version_they_last_resolved_to() -> None:
+    # The consumer last built when v1 was latest (or the model was unversioned);
+    # v2 is latest now and loses a column, so its refs by name break on resync.
+    old = [
+        _versioned(1, 2, [("id", "integer"), ("tier", "text")]),
+        _versioned(2, 2, [("id", "integer"), ("tier", "text")]),
+    ]
+    new = [
+        _versioned(1, 2, [("id", "integer"), ("tier", "text")]),
+        _versioned(2, 2, [("id", "integer")]),
+    ]
+    (change,) = _diff(old, new)
+    assert change.target == "tiers (v2)"
+    assert change.affects("tiers", 1, pinned=False)
+    assert change.affects("tiers", None, pinned=False)
+    assert not change.affects("tiers", 1, pinned=True)
+
+
 def test_becoming_versioned_keeps_refs_by_name_working() -> None:
     old = [model_node("tiers", columns=[("id", "integer")])]
     new = [_versioned(1, 1, [("id", "integer")])]
     changes = _diff(old, new)
     assert not has_breaking(changes)
+
+
+def test_quoted_field_names_in_types_are_compared_exactly() -> None:
+    old = model_node("orders", columns=[("s", 'STRUCT("a, b" INTEGER)')])
+    renamed = model_node("orders", columns=[("s", 'STRUCT("a,b" INTEGER)')])
+    recased = model_node("orders", columns=[("s", 'STRUCT("A, b" INTEGER)')])
+    respaced = model_node("orders", columns=[("s", 'struct( "a, b"  integer )')])
+    assert has_breaking(_diff([old], [renamed]))
+    assert has_breaking(_diff([old], [recased]))
+    assert _diff([old], [respaced]) == []

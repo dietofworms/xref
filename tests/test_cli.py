@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
 from typer.testing import CliRunner
 
 from tests.conftest import manifest_dict, model_node, write_manifest
+from xref import operations
 from xref.cli import app
 
 runner = CliRunner()
@@ -120,6 +121,39 @@ def test_sync_removes_packages_dropped_from_config(tmp_path: Path) -> None:
     assert packages == {"packages": [{"local": ".xref/finance"}]}
 
 
+def test_sync_removes_packages_left_under_an_old_mesh_dir(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path, "core")), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+
+    (consumer / "xref.yml").write_text(f"store: {store}\nprojects: [core]\nmesh_dir: vendor/xref\n")
+    out = _run("sync", "--project-dir", str(consumer))
+    assert "Removed old stub package .xref/core" in out
+    assert "no longer in xref.yml" not in out
+    assert not (consumer / ".xref" / "core").exists()
+    assert (consumer / "vendor" / "xref" / "core" / "models" / "orders.sql").exists()
+    packages = yaml.safe_load((consumer / "packages.yml").read_text())
+    # Two entries for one package name would make `dbt deps` fail.
+    assert packages == {"packages": [{"local": "vendor/xref/core"}]}
+
+
+def test_sync_leaves_other_local_packages_alone(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path, "core")), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    (consumer / "vendor" / "utils").mkdir(parents=True)
+    (consumer / "packages.yml").write_text(
+        "packages:\n  - local: vendor/utils\n  - local: ../shared\n"
+    )
+    _run("sync", "--project-dir", str(consumer))
+    _run("sync", "--project-dir", str(consumer))
+    packages = yaml.safe_load((consumer / "packages.yml").read_text())
+    assert {"local": "vendor/utils"} in packages["packages"]
+    assert {"local": "../shared"} in packages["packages"]
+    assert (consumer / "vendor" / "utils").exists()
+
+
 def test_sync_will_not_overwrite_a_folder_it_did_not_create(tmp_path: Path) -> None:
     store = tmp_path / "store"
     _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
@@ -201,6 +235,54 @@ def test_publish_keeps_history(tmp_path: Path) -> None:
 def test_diff_with_nothing_published(tmp_path: Path) -> None:
     out = _run("diff", "--project-dir", str(_producer(tmp_path)), "--store", str(tmp_path / "s"))
     assert "Nothing published for core" in out
+
+
+def test_diff_fails_on_an_empty_published_manifest(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    producer = _producer(tmp_path)
+    _run("publish", "--project-dir", str(producer), "--store", str(store))
+    (store / "core" / "prod" / "manifest.json").write_bytes(b"")
+    result = runner.invoke(app, ["diff", "--project-dir", str(producer), "--store", str(store)])
+    assert result.exit_code == 1
+    assert "is not a manifest xref can read" in result.output
+
+
+def test_failed_swap_keeps_the_old_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    package = consumer / ".xref" / "core"
+    before = {p.relative_to(package): p.read_bytes() for p in package.rglob("*") if p.is_file()}
+
+    real_rename = Path.rename
+
+    def fail_into_place(self: Path, target: Path) -> Path:
+        if self.name.startswith(".core-") and Path(target) == package:
+            raise OSError("disk full")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail_into_place)
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    monkeypatch.undo()
+    assert result.exit_code != 0
+    after = {p.relative_to(package): p.read_bytes() for p in package.rglob("*") if p.is_file()}
+    assert after == before
+    assert sorted(p.name for p in package.parent.iterdir()) == ["core"]
+
+
+def test_sync_clears_leftover_staging_folders_quietly(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    mesh = consumer / ".xref"
+    shutil.copytree(mesh / "core", mesh / ".core-abcd1234")
+    shutil.copytree(mesh / "core", mesh / ".core.old-x_y_z123")
+    (mesh / ".keep-me").mkdir()
+    out = _run("sync", "--project-dir", str(consumer))
+    assert "Removed" not in out
+    assert sorted(p.name for p in mesh.iterdir()) == [".keep-me", "core"]
 
 
 def test_consumer_usage_flows_into_impact_and_diff(tmp_path: Path) -> None:
@@ -286,3 +368,129 @@ def test_pinned_refs_are_recorded(tmp_path: Path) -> None:
     _run("publish", "--project-dir", str(consumer))
     out = _run("impact", "--project", "core", "--project-dir", str(consumer))
     assert "tiers v1, pinned <- model.consumer.segments" in out
+
+
+def test_sync_leaves_unmarked_folders_that_look_like_leftovers(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    lookalike = consumer / ".xref" / ".cache-20261128"
+    lookalike.mkdir()
+    (lookalike / "data.txt").write_text("not xref's")
+    _run("sync", "--project-dir", str(consumer))
+    assert (lookalike / "data.txt").exists()
+
+
+def test_sync_never_follows_a_symlink_out_of_the_project(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    # An external folder that looks like an xref package, linked into the mesh dir.
+    external = tmp_path / "elsewhere" / "shared"
+    shutil.copytree(consumer / ".xref" / "core", external)
+    (consumer / ".xref" / "shared").symlink_to(external, target_is_directory=True)
+    _run("sync", "--project-dir", str(consumer))
+    assert (external / ".xref.json").exists()
+
+
+def test_sync_refuses_a_mesh_dir_inside_an_old_package(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    (consumer / "xref.yml").write_text(
+        f"store: {store}\nprojects: [core]\nmesh_dir: .xref/core/mesh\n"
+    )
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    assert result.exit_code == 1, result.output
+    assert "overlaps the old package at .xref/core" in result.output
+    # Nothing was written or deleted.
+    assert (consumer / ".xref" / "core" / ".xref.json").exists()
+    assert not (consumer / ".xref" / "core" / "mesh").exists()
+
+
+def test_explicit_empty_projects_keeps_syncing(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    (consumer / "xref.yml").write_text(f"store: {store}\nprojects: []\n")
+    assert "Removed stub package for core" in _run("sync", "--project-dir", str(consumer))
+    _run("sync", "--project-dir", str(consumer))  # still fine with nothing left
+    # Leaving `projects` out altogether is still a mistake worth reporting.
+    (consumer / "xref.yml").write_text(f"store: {store}\n")
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    assert result.exit_code == 1
+    assert "No upstream projects listed" in result.output
+
+
+def test_interrupt_after_moving_the_old_package_aside_restores_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    package = consumer / ".xref" / "core"
+    real_rename = Path.rename
+
+    def interrupt_after_backup(self: Path, target: Path) -> Path:
+        moved = real_rename(self, target)
+        if self == package:
+            raise KeyboardInterrupt
+        return moved
+
+    monkeypatch.setattr(Path, "rename", interrupt_after_backup)
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    monkeypatch.undo()
+    assert result.exit_code != 0
+    assert (package / ".xref.json").exists()
+    assert sorted(p.name for p in package.parent.iterdir()) == ["core"]
+
+
+def test_omitted_projects_never_deletes_synced_packages(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    (consumer / "xref.yml").write_text(f"store: {store}\n")
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    assert result.exit_code == 1
+    assert (consumer / ".xref" / "core" / ".xref.json").exists()
+    assert ".xref/core" in (consumer / "packages.yml").read_text()
+
+
+def test_sync_restores_a_backup_left_by_a_killed_swap(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    mesh = consumer / ".xref"
+    # Killed between the renames: the package is only in its backup.
+    (mesh / "core").rename(mesh / ".core.old-abcd1234")
+    _run("sync", "--project-dir", str(consumer))
+    assert sorted(p.name for p in mesh.iterdir()) == ["core"]
+    assert (mesh / "core" / ".xref.json").exists()
+
+
+def test_backup_is_kept_when_the_replacement_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    mesh = consumer / ".xref"
+    (mesh / "core").rename(mesh / ".core.old-abcd1234")
+
+    def fail(*_: object) -> dict[PurePosixPath, str]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(operations, "render_stub_package", fail)
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    monkeypatch.undo()
+    assert result.exit_code != 0
+    # The backup went back into place before the failed write, so a good package remains.
+    assert (mesh / "core" / ".xref.json").exists()

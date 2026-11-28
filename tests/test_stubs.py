@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -8,8 +9,8 @@ import yaml
 
 from tests.conftest import manifest_dict, model_node
 from xref.manifest import load_manifest, parse_manifest
-from xref.published import PublishedManifest, from_manifest
-from xref.stubs import MODELS_YAML, render_stub_package
+from xref.published import PublishedManifest, PublishedModel, from_manifest
+from xref.stubs import MODELS_YAML, cte_alias, render_stub_package
 
 NOW = datetime(2026, 11, 18, 12, 0, tzinfo=UTC)
 
@@ -33,7 +34,7 @@ def test_stub_package_for_real_manifest(producer_manifest_path: Path) -> None:
     assert yaml.safe_load(files[PurePosixPath("dbt_project.yml")])["name"] == "producer"
 
     sql = files[PurePosixPath("models/dim_customers.sql")]
-    assert "{{ config(materialized='ephemeral') }}" in sql
+    assert "{{ config(materialized='ephemeral', alias='producer__dim_customers_92f2a79b') }}" in sql
     assert sql.endswith('select * from "warehouse"."core"."dim_customers"\n')
 
     models = yaml.safe_load(files[MODELS_YAML])["models"]
@@ -121,3 +122,41 @@ def test_braces_in_descriptions_are_not_evaluated() -> None:
     (model,) = entry["models"]
     assert model["description"] == "{% raw %}Use {{ var }} literally{% endraw %}"
     assert model["columns"][0]["description"] == "{% raw %}{% not jinja %}{% endraw %}"
+
+
+def test_stub_aliases_are_unique_across_projects_and_versions() -> None:
+    # dbt names ephemeral CTEs after the alias alone, so same-named models from two
+    # upstreams must get different aliases, and versions must give valid identifiers.
+    core = _publish(manifest_dict(model_node("dim"), project="core"))
+    sales = _publish(
+        manifest_dict(
+            model_node("dim", project="sales"),
+            model_node("fv", project="sales", version="1.5", latest_version=2),
+            model_node("fv", project="sales", version=2, latest_version=2),
+            project="sales",
+        )
+    )
+
+    def alias(sql: str) -> str:
+        found = re.search(r"alias='([^']*)'", sql)
+        assert found is not None
+        return found.group(1)
+
+    files = render_stub_package(sales)
+    aliases = [
+        alias(render_stub_package(core)[PurePosixPath("models/dim.sql")]),
+        alias(files[PurePosixPath("models/dim.sql")]),
+        alias(files[PurePosixPath("models/fv_v1.5.sql")]),
+        alias(files[PurePosixPath("models/fv_v2.sql")]),
+    ]
+    for got, readable in zip(
+        aliases, ["core__dim", "sales__dim", "sales__fv_v1_5", "sales__fv_v2"], strict=True
+    ):
+        assert re.fullmatch(rf"{readable}_[0-9a-f]{{8}}", got), got
+
+
+def test_cte_aliases_do_not_collide_across_project_and_model_boundaries() -> None:
+    def model(name: str) -> PublishedModel:
+        return PublishedModel(name=name, relation_name=f'"db"."s"."{name}"')
+
+    assert cte_alias("a", model("b__c")) != cte_alias("a__b", model("c"))

@@ -1,0 +1,9 @@
+name: marketing
+version: "1.0.0"
+profile: marketing
+
+model-paths: ["models"]
+
+models:
+  marketing:
+    +materialized: table

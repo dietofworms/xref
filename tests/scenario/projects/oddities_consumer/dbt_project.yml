@@ -1,0 +1,9 @@
+name: oddities_consumer
+version: "1.0.0"
+profile: oddities_consumer
+
+model-paths: ["models"]
+
+models:
+  oddities_consumer:
+    +materialized: table

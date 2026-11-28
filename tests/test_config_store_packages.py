@@ -44,6 +44,12 @@ def test_mesh_dir_must_stay_inside_project(tmp_path: Path, mesh_dir: str) -> Non
         load_config(tmp_path)
 
 
+def test_empty_environment_route_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "xref.yml").write_text("environments:\n  prod: [prod]\n  dev: []\n")
+    with pytest.raises(XrefError, match=r"environments\.dev lists no upstream environments"):
+        load_config(tmp_path)
+
+
 @pytest.mark.parametrize(
     ("environments", "upstream", "env", "expected"),
     [
@@ -185,6 +191,11 @@ def test_local_store_lists_keys_under_a_prefix(tmp_path: Path) -> None:
         "core/prod/consumers/a/dev.json",
         "core/prod/consumers/b/prod.json",
     ]
+
+
+def test_local_store_list_fails_when_the_store_directory_is_missing(tmp_path: Path) -> None:
+    with pytest.raises(XrefError, match="does not exist"):
+        LocalStore(tmp_path / "missing").list("core/prod/consumers")
 
 
 def test_fsspec_store_lists_keys_under_a_prefix() -> None:
