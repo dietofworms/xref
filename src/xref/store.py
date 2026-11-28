@@ -100,6 +100,10 @@ class LocalStore:
     def list(self, prefix: str) -> list[str]:
         base = self._path(prefix)
         root = self.root.resolve()
+        # A missing prefix means "nothing there yet"; a missing root is almost
+        # always a wrong --store path, and listing it must not look like "no consumers".
+        if not root.is_dir():
+            raise XrefError(f"Store directory {self.root} does not exist.")
         try:
             files = [p for p in base.rglob("*") if p.is_file() and not p.name.startswith(".")]
         except OSError as exc:

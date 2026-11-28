@@ -187,6 +187,11 @@ def test_local_store_lists_keys_under_a_prefix(tmp_path: Path) -> None:
     ]
 
 
+def test_local_store_list_fails_when_the_store_directory_is_missing(tmp_path: Path) -> None:
+    with pytest.raises(XrefError, match="does not exist"):
+        LocalStore(tmp_path / "missing").list("core/prod/consumers")
+
+
 def test_fsspec_store_lists_keys_under_a_prefix() -> None:
     store = open_store("memory://xref-list-bucket/prefix")
     assert store.list("core/prod/consumers") == []

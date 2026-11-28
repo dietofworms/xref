@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -138,7 +139,8 @@ def diff(
     key = manifest_key(published.project_name, environment)
     location = store.describe(key)
     data = store.read(key)
-    baseline = parse_published(data, location) if data else None
+    # An empty object is a truncated upload, not "nothing published": parse it and fail.
+    baseline = parse_published(data, location) if data is not None else None
     changes = diff_published(baseline, published, now.date()) if baseline else []
 
     consumers: list[UsageReport] = []
@@ -259,22 +261,49 @@ def _write_package(package_dir: Path, published: PublishedManifest, source: str)
             "published_at": published.published_at,
         }
         (staging / MARKER_FILE).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
-        if package_dir.exists():
-            shutil.rmtree(package_dir)
-        staging.rename(package_dir)
+        _swap_into_place(staging, package_dir)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+
+
+def _swap_into_place(staging: Path, package_dir: Path) -> None:
+    """Move the old package aside, the new one in, then delete the old one, so an
+    interruption at any step leaves a complete package (old or new) in place."""
+    if not package_dir.exists():
+        staging.rename(package_dir)
+        return
+    backup = Path(tempfile.mkdtemp(dir=package_dir.parent, prefix=f".{package_dir.name}.old-"))
+    backup.rmdir()
+    package_dir.rename(backup)
+    try:
+        staging.rename(package_dir)
+    except BaseException:
+        backup.rename(package_dir)
+        raise
+    shutil.rmtree(backup, ignore_errors=True)
+
+
+# `.<project>-<random>` (staging) and `.<project>.old-<random>` (backup), from tempfile.mkdtemp.
+_LEFTOVER = re.compile(r"^\.[A-Za-z_][A-Za-z0-9_]*(\.old)?-[a-z0-9_]{8}$")
 
 
 def _remove_stale(project_dir: Path, mesh_dir: Path, keep: set[str]) -> list[str]:
     """Delete stub packages for projects no longer in xref.yml, and their packages entries."""
     if not mesh_dir.exists():
         return []
+    children = [c for c in sorted(mesh_dir.iterdir()) if c.is_dir()]
+    # A sync killed outright (SIGKILL, power loss) can leave its staging or backup
+    # folder behind. Neither is in packages.yml, so just clear them away.
+    for child in children:
+        if _LEFTOVER.match(child.name):
+            shutil.rmtree(child, ignore_errors=True)
     stale = [
         child
-        for child in sorted(mesh_dir.iterdir())
-        if child.is_dir() and child.name not in keep and (child / MARKER_FILE).exists()
+        for child in children
+        if not _LEFTOVER.match(child.name)
+        and child.name not in keep
+        and (child / MARKER_FILE).exists()
     ]
     # Remove the packages entries first: if that fails, the folders stay and dbt deps still works.
     remove_local_packages(project_dir, [c.relative_to(project_dir).as_posix() for c in stale])
