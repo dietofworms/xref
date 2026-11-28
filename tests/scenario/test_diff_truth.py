@@ -431,3 +431,29 @@ def test_allow_breaking_and_publish_warnings(scenario: Scenario) -> None:
 
     # Once published, the change is the baseline: diff is clean again.
     assert run_diff(scenario).code == 0
+
+
+def test_used_by_after_latest_moves_before_consumer_rebuilds(scenario: Scenario) -> None:
+    """Producers often publish several times between two consumer runs."""
+    scenario.full_cycle()
+    # Release 1: add v3 (same columns) and make it latest. Not breaking.
+    scenario.write(PRODUCER, "models/marts/customer_tiers_v3.sql", V3_SQL)
+    scenario.edit(PRODUCER, MARTS, TIER_VERSIONS, TIER_VERSIONS + "      - v: 3\n")
+    scenario.edit(PRODUCER, MARTS, "latest_version: 2", "latest_version: 3")
+    scenario.build_and_publish()
+    # marketing has not run since: its usage report still says it uses v2 by name.
+    # Release 2: drop tier from v3, which marketing's unpinned ref now resolves to.
+    scenario.write(PRODUCER, "models/marts/customer_tiers_v3.sql", V3_NO_TIER_SQL)
+    scenario.edit(
+        PRODUCER,
+        MARTS,
+        "      - v: 3\n",
+        "      - v: 3\n        columns:\n          - include: all\n            exclude: [tier]\n",
+    )
+
+    verdict = judge(scenario, consumer_builds=False)
+
+    line = "customer_tiers (v3): column tier removed"
+    assert verdict.code == 1
+    assert verdict.breaking == [line]
+    assert verdict.used_by == {line: {TIERS}}
