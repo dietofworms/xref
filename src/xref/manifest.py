@@ -9,7 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from xref._typing import as_mapping
+from xref._typing import as_list, as_mapping
 from xref.errors import XrefError
 
 SUPPORTED_SCHEMA_VERSIONS = frozenset({"https://schemas.getdbt.com/dbt/manifest/v12.json"})
@@ -56,12 +56,29 @@ class Metadata(BaseModel):
     adapter_type: str | None = None
 
 
+class Ref(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    package: str | None = None
+    version: ModelVersion | None = None
+
+
+class Dependent(BaseModel):
+    """One of the project's own resources and what it depends on."""
+
+    unique_id: str
+    depends_on: list[str]
+    refs: list[Ref]
+
+
 class Manifest(BaseModel):
-    """A dbt manifest reduced to the project's own models."""
+    """A dbt manifest reduced to the project's own models and their dependencies."""
 
     metadata: Metadata
     project_name: str
     models: list[ModelNode]
+    dependents: list[Dependent] = []
 
     def public_models(self) -> list[ModelNode]:
         return [m for m in self.models if m.access == "public"]
@@ -113,7 +130,39 @@ def parse_manifest(raw: dict[str, Any], source: str = "manifest") -> Manifest:
             raise XrefError(f"{source}: could not read {unique_id}: {exc}") from None
 
     models.sort(key=lambda m: m.unique_id)
-    return Manifest(metadata=metadata, project_name=project_name, models=models)
+    return Manifest(
+        metadata=metadata,
+        project_name=project_name,
+        models=models,
+        dependents=_dependents(raw, project_name),
+    )
+
+
+# Manifest sections whose entries can ref models. Exposures matter most for
+# impact analysis: they are the dashboards and apps downstream of a model.
+DEPENDENT_SECTIONS = ("nodes", "exposures", "semantic_models", "metrics", "saved_queries")
+
+
+def _dependents(raw: dict[str, Any], project_name: str) -> list[Dependent]:
+    found: list[Dependent] = []
+    for section in DEPENDENT_SECTIONS:
+        entries = as_mapping(raw.get(section)) or {}
+        for unique_id, value in entries.items():
+            node = as_mapping(value)
+            if node is None or node.get("package_name") != project_name:
+                continue
+            depends_on = as_mapping(node.get("depends_on")) or {}
+            parents = [p for p in as_list(depends_on.get("nodes")) or [] if isinstance(p, str)]
+            if not parents:
+                continue
+            refs: list[Ref] = []
+            for item in as_list(node.get("refs")) or []:
+                try:
+                    refs.append(Ref.model_validate(item))
+                except ValidationError:
+                    continue  # older ref shapes carry nothing usage needs
+            found.append(Dependent(unique_id=str(unique_id), depends_on=parents, refs=refs))
+    return sorted(found, key=lambda d: d.unique_id)
 
 
 def _infer_project_name(nodes: dict[str, Any]) -> str:

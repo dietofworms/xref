@@ -54,7 +54,39 @@ Extras: `s3` (S3 and S3-compatible), `gcs` (Google Cloud Storage), `azure`
    and private models stay in the producer.
 
 Publish from every environment consumers should read, for example a staging
-job with `--env staging`.
+job with `--env staging`. Each publish also keeps a dated copy under
+`<project>/<env>/history/`.
+
+## Producer: catch breaking changes in CI
+
+In the producer's pull request job, compare the new build with what consumers
+read now:
+
+```
+dbt parse
+xref diff --env prod --store s3://my-bucket/xref
+```
+
+`xref diff` exits 1 when a change would break a consumer ref:
+
+```
+Comparing core_platform with s3://my-bucket/xref/core_platform/prod/manifest.json (built 3h ago)
+Breaking:
+  dim_customers: column email removed
+    used by marketing (prod): model.marketing.customer_segments, exposure.marketing.churn
+Other changes:
+  dim_customers: column email_address added
+1 breaking change(s). Add a model version instead, or agree the change with the consumers listed.
+```
+
+Breaking means a model or pinned version disappears, a column disappears, or a
+declared `data_type` changes. Adding models, versions and columns, editing
+descriptions and moving a relation are not breaking. Refs by name and refs
+pinned with `v=` are checked separately, so moving `latest_version` to a new
+version breaks only unpinned refs, and removing a version after its
+`deprecation_date` is not breaking. Column checks need the columns documented in
+YAML; type checks need `data_type`. Pass `--allow-breaking` to report without
+failing. `xref publish` prints the same breaking changes as warnings.
 
 ## Consumer: sync before deps
 
@@ -86,7 +118,37 @@ job with `--env staging`.
    select * from {{ ref('core_platform', 'dim_customers', v=1) }}  -- versioned
    ```
 
+5. Report what you use, after the build in the job:
+
+   ```
+   dbt build
+   xref publish --env prod
+   ```
+
+   This writes one usage report per upstream to
+   `<upstream>/<upstream env>/consumers/<project>/<env>.json`: which of your
+   models, exposures, semantic models and metrics ref which upstream models,
+   and whether the ref is pinned to a version. A project that is both
+   consumer and producer gets both from the same command. A pure consumer
+   publishes no manifest of its own.
+
 The consumer's warehouse credentials need read access to the producer's tables.
+
+## Impact: who uses my models
+
+```
+xref impact dim_customers --env prod
+```
+
+lists every consumer project that reported using `dim_customers` from the
+producer's `prod` manifest, with the resources that ref it and when each
+consumer last reported. Omit the model to list everything consumers use, and
+pass `--project` to ask about another producer. `xref diff` uses the same
+reports to name the consumers each breaking change hits.
+
+Usage is model-level: xref knows `customer_segments` refs `dim_customers`, not
+which columns it selects. A consumer that never runs `xref publish` is
+invisible to impact and diff.
 
 ## Environments
 
@@ -120,7 +182,9 @@ environments:
 
 A store is a URL (`s3://`, `gs://`, `az://`, or any fsspec URL) or a directory
 path. Relative paths resolve against `--project-dir`. Publishing needs write
-access (on S3, `s3:PutObject`), syncing needs read access (`s3:GetObject`).
+access (on S3, `s3:PutObject`) and read access to compare with the previous
+manifest, syncing needs read access (`s3:GetObject`), and `xref impact` and the
+consumer list in `xref diff` need list access (`s3:ListBucket`).
 Cloud credentials come from the usual places: on S3, the standard AWS
 environment variables, profile or instance role.
 

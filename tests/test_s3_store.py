@@ -78,3 +78,11 @@ def test_missing_bucket_write_is_a_clear_error(s3: str) -> None:
     store = open_store("s3://xref-no-such-bucket/xref")
     with pytest.raises(XrefError, match="Could not write s3://xref-no-such-bucket/xref/k"):
         store.write("k", b"x")
+
+
+def test_s3_lists_keys_under_a_prefix(s3: str) -> None:
+    store = open_store(s3)
+    store.write("core/prod/consumers/mkt/prod.json", b"{}")
+    store.write("core/prod/manifest.json", b"{}")
+    assert store.list("core/prod/consumers") == ["core/prod/consumers/mkt/prod.json"]
+    assert store.list("nothing/here") == []

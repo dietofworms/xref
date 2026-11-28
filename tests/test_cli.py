@@ -160,3 +160,129 @@ def test_failed_fetch_leaves_existing_packages_untouched(tmp_path: Path) -> None
     assert result.exit_code == 1
     assert "No published manifest for missing" in result.output
     assert marker.read_text() == before
+
+
+# --- diff, usage and impact ------------------------------------------------
+
+
+def _consumer_build(consumer: Path, *parents: str, pinned: int | None = None) -> None:
+    """Write a consumer manifest whose `segments` model refs the given upstream models."""
+    node = model_node("segments", project="consumer", access="protected")
+    node["depends_on"] = {"nodes": list(parents), "macros": []}
+    node["refs"] = [
+        {"name": p.split(".")[2], "package": p.split(".")[1], "version": pinned} for p in parents
+    ]
+    data = manifest_dict(node, project="consumer")
+    data["exposures"] = {
+        "exposure.consumer.churn_dashboard": {
+            "package_name": "consumer",
+            "depends_on": {"nodes": ["model.consumer.segments", *parents]},
+            "refs": [],
+        }
+    }
+    write_manifest(consumer / "target" / "manifest.json", data)
+
+
+def _rebuild_producer(project: Path, columns: list[tuple[str, str | None]]) -> None:
+    node = model_node("orders", project="core", columns=columns)
+    write_manifest(project / "target" / "manifest.json", manifest_dict(node, project="core"))
+
+
+def test_publish_keeps_history(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    producer = _producer(tmp_path)
+    _run("publish", "--project-dir", str(producer), "--store", str(store))
+    _run("publish", "--project-dir", str(producer), "--store", str(store))
+    history = sorted((store / "core" / "prod" / "history").iterdir())
+    assert len(history) == 2
+    assert history[-1].read_bytes() == (store / "core" / "prod" / "manifest.json").read_bytes()
+
+
+def test_diff_with_nothing_published(tmp_path: Path) -> None:
+    out = _run("diff", "--project-dir", str(_producer(tmp_path)), "--store", str(tmp_path / "s"))
+    assert "Nothing published for core" in out
+
+
+def test_consumer_usage_flows_into_impact_and_diff(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    producer = _producer(tmp_path)
+    _rebuild_producer(producer, [("id", "integer"), ("email", "varchar")])
+    _run("publish", "--project-dir", str(producer), "--store", str(store))
+
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    _consumer_build(consumer, "model.core.orders")
+    out = _run("publish", "--project-dir", str(consumer))
+    # A pure consumer publishes usage, not an empty manifest, and no warning about it.
+    assert "Published" not in out
+    assert "Recorded use of 1 model(s) from core (prod)" in out
+    assert not (store / "consumer").exists()
+    report = json.loads(
+        (store / "core" / "prod" / "consumers" / "consumer" / "prod.json").read_text()
+    )
+    assert report["models"] == [
+        {
+            "name": "orders",
+            "version": None,
+            "used_by": [
+                {"unique_id": "exposure.consumer.churn_dashboard", "pinned": False},
+                {"unique_id": "model.consumer.segments", "pinned": False},
+            ],
+        }
+    ]
+
+    out = _run("impact", "orders", "--project-dir", str(producer), "--store", str(store))
+    assert "consumer (prod, reported" in out
+    assert "orders <- model.consumer.segments" in out
+    assert "1 consumer project(s) use core.orders (prod)." in out
+
+    # The producer drops a column: diff names the consumer and fails.
+    _rebuild_producer(producer, [("id", "integer")])
+    result = runner.invoke(app, ["diff", "--project-dir", str(producer), "--store", str(store)])
+    assert result.exit_code == 1, result.output
+    assert "orders: column email removed" in result.output
+    assert (
+        "used by consumer (prod): exposure.consumer.churn_dashboard, model.consumer.segments"
+        in result.output
+    )
+
+    out = _run("diff", "--project-dir", str(producer), "--store", str(store), "--allow-breaking")
+    assert "1 breaking change(s)" in out
+
+    # Publishing anyway warns.
+    result = runner.invoke(app, ["publish", "--project-dir", str(producer), "--store", str(store)])
+    assert result.exit_code == 0, result.output
+    assert "breaking for consumers: orders: column email removed" in result.output
+
+
+def test_consumer_that_stops_using_an_upstream_clears_its_report(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    _consumer_build(consumer, "model.core.orders")
+    _run("publish", "--project-dir", str(consumer))
+    _consumer_build(consumer)
+    _run("publish", "--project-dir", str(consumer))
+    out = _run("impact", "--project", "core", "--project-dir", str(consumer))
+    assert "No consumer has reported using core (prod)" in out
+
+
+def test_unsynced_upstream_is_a_warning(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _consumer_build(consumer, "model.core.orders")
+    result = runner.invoke(app, ["publish", "--project-dir", str(consumer)])
+    assert result.exit_code == 0, result.output
+    assert "core has not been synced here" in result.output
+
+
+def test_pinned_refs_are_recorded(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    _consumer_build(consumer, "model.core.tiers.v1", pinned=1)
+    _run("publish", "--project-dir", str(consumer))
+    out = _run("impact", "--project", "core", "--project-dir", str(consumer))
+    assert "tiers v1, pinned <- model.consumer.segments" in out

@@ -137,3 +137,24 @@ def test_publish_sync_build(tmp_path: Path) -> None:
     assert segments == [(5,)]
     assert tiers == [(2,)]
     assert stub_objects == [(0,)]
+
+    # The consumer reports what it uses; the producer sees it in impact and diff.
+    reported = runner.invoke(app, ["publish", "--project-dir", str(consumer)])
+    assert reported.exit_code == 0, reported.output
+    assert "Recorded use of 4 model(s) from producer (prod)" in reported.output
+
+    impact = runner.invoke(app, ["impact", "--project-dir", str(producer), "--store", str(store)])
+    assert impact.exit_code == 0, impact.output
+    assert "dim_customers <- model.consumer.customer_segments" in impact.output
+    assert "customer_tiers v1, pinned <- model.consumer.tier_check" in impact.output
+    assert "customer_tiers v2 <- model.consumer.tier_check" in impact.output
+
+    sql = producer / "models" / "dim_customers.sql"
+    sql.write_text(sql.read_text().replace("c.email,", "c.email as email_address,"))
+    schema = producer / "models" / "schema.yml"
+    schema.write_text(schema.read_text().replace("- name: email\n", "- name: email_address\n"))
+    _dbt(producer, "parse")
+    diffed = runner.invoke(app, ["diff", "--project-dir", str(producer), "--store", str(store)])
+    assert diffed.exit_code == 1, diffed.output
+    assert "dim_customers: column email removed" in diffed.output
+    assert "used by consumer (prod): model.consumer.customer_segments" in diffed.output

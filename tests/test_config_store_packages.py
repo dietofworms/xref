@@ -8,7 +8,7 @@ import yaml
 from xref.config import Config, Upstream, load_config
 from xref.errors import XrefError
 from xref.packages import ensure_local_packages, remove_local_packages
-from xref.store import FsspecStore, LocalStore, open_store
+from xref.store import FsspecStore, LocalStore, history_key, open_store
 
 # --- config ---------------------------------------------------------------
 
@@ -173,3 +173,31 @@ def test_multiline_entry_is_not_removed_silently(tmp_path: Path) -> None:
     with pytest.raises(XrefError, match="Delete these entries"):
         remove_local_packages(tmp_path, [".xref/core"])
     assert (tmp_path / "packages.yml").read_text() == original
+
+
+def test_local_store_lists_keys_under_a_prefix(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path)
+    assert store.list("core/prod/consumers") == []
+    store.write("core/prod/consumers/b/prod.json", b"{}")
+    store.write("core/prod/consumers/a/dev.json", b"{}")
+    store.write("core/prod/manifest.json", b"{}")
+    assert store.list("core/prod/consumers") == [
+        "core/prod/consumers/a/dev.json",
+        "core/prod/consumers/b/prod.json",
+    ]
+
+
+def test_fsspec_store_lists_keys_under_a_prefix() -> None:
+    store = open_store("memory://xref-list-bucket/prefix")
+    assert store.list("core/prod/consumers") == []
+    store.write("core/prod/consumers/a/prod.json", b"{}")
+    store.write("core/prod/manifest.json", b"{}")
+    assert store.list("core/prod/consumers") == ["core/prod/consumers/a/prod.json"]
+
+
+def test_history_keys_sort_by_time_and_avoid_colons() -> None:
+    first = history_key("core", "prod", "2026-11-28T02:00:00.000001+00:00")
+    second = history_key("core", "prod", "2026-11-28T14:00:00+11:00")
+    assert first == "core/prod/history/20261128T020000000001Z.json"
+    assert ":" not in second
+    assert first < second

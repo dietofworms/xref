@@ -1,7 +1,8 @@
-"""The two operations behind the CLI: publish and sync."""
+"""The operations behind the CLI: publish, sync, diff and impact."""
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -13,21 +14,25 @@ import yaml
 
 from xref._typing import as_mapping
 from xref.config import Config
+from xref.diff import Change, diff_published
 from xref.errors import XrefError
 from xref.manifest import load_manifest
 from xref.packages import ensure_local_packages, remove_local_packages
 from xref.published import PublishedManifest, from_manifest, parse_published
-from xref.store import ManifestStore, manifest_key
+from xref.store import ManifestStore, history_key, manifest_key, usage_key
 from xref.stubs import render_stub_package
-
-MARKER_FILE = ".xref.json"
+from xref.usage import MARKER_FILE, UsageReport, build_usage, read_usage, synced_upstreams
 
 
 @dataclass
 class PublishResult:
     published: PublishedManifest
-    location: str
+    location: str | None
+    """Where the manifest went, or None when there was nothing to publish."""
     warnings: list[str]
+    changes: list[Change] | None = None
+    """Changes since the manifest it replaced, or None for a first publish."""
+    usage: list[tuple[UsageReport, str]] = field(default_factory=list[tuple[UsageReport, str]])
 
 
 def publish(
@@ -35,12 +40,127 @@ def publish(
     store: ManifestStore,
     environment: str,
     now: datetime | None = None,
+    *,
+    project_dir: Path | None = None,
+    config: Config | None = None,
 ) -> PublishResult:
+    """Publish public models, and record which upstream models this project uses.
+
+    A project with upstreams in xref.yml is a consumer; one that also has
+    public models is both. A pure consumer publishes no manifest unless it
+    published one before (so removing its last public model still reaches
+    `xref diff`).
+    """
+    now = now or datetime.now(UTC)
+    config = config or Config()
     manifest = load_manifest(manifest_path)
-    published, warnings = from_manifest(manifest, environment, now)
+    is_consumer = bool(config.projects)
+    published, warnings = from_manifest(manifest, environment, now, warn_if_empty=not is_consumer)
     key = manifest_key(published.project_name, environment)
-    store.write(key, published.model_dump_json(indent=2).encode())
-    return PublishResult(published=published, location=store.describe(key), warnings=warnings)
+
+    previous_data = store.read(key)
+    previous: PublishedManifest | None = None
+    if previous_data is not None:
+        try:
+            previous = parse_published(previous_data, store.describe(key))
+        except XrefError as error:
+            warnings.append(f"Replacing a manifest xref cannot compare with. {error}")
+    changes = diff_published(previous, published, now.date()) if previous else None
+
+    location: str | None = None
+    if published.models or previous_data is not None:
+        body = published.model_dump_json(indent=2).encode()
+        # History first, so the latest manifest never points past a missing copy.
+        store.write(history_key(published.project_name, environment, published.published_at), body)
+        store.write(key, body)
+        location = store.describe(key)
+
+    usage: list[tuple[UsageReport, str]] = []
+    if is_consumer:
+        upstreams, usage_warnings = synced_upstreams(project_dir or Path("."), config)
+        warnings.extend(usage_warnings)
+        for upstream in upstreams:
+            report = build_usage(manifest, environment, upstream, now)
+            report_key = usage_key(
+                upstream.name, upstream.environment, manifest.project_name, environment
+            )
+            # Written even when empty, so a consumer that stops using an upstream says so.
+            store.write(report_key, report.model_dump_json(indent=2).encode())
+            usage.append((report, store.describe(report_key)))
+
+    return PublishResult(
+        published=published, location=location, warnings=warnings, changes=changes, usage=usage
+    )
+
+
+@dataclass
+class Affected:
+    report: UsageReport
+    unique_ids: list[str]
+
+
+@dataclass
+class DiffResult:
+    published: PublishedManifest
+    baseline: PublishedManifest | None
+    baseline_location: str
+    changes: list[Change]
+    consumers: list[UsageReport]
+    usage_error: str | None = None
+    """Set when consumer usage could not be read (for example, no list permission)."""
+
+    def affected(self, change: Change) -> list[Affected]:
+        found: list[Affected] = []
+        for report in self.consumers:
+            ids = sorted(
+                {
+                    used_by.unique_id
+                    for used in report.uses(change.model)
+                    for used_by in used.used_by
+                    if change.affects(used.name, used.version, used_by.pinned)
+                }
+            )
+            if ids:
+                found.append(Affected(report, ids))
+        return found
+
+
+def diff(
+    manifest_path: Path,
+    store: ManifestStore,
+    environment: str,
+    now: datetime | None = None,
+) -> DiffResult:
+    """Compare the local manifest with what is published for `environment`."""
+    now = now or datetime.now(UTC)
+    manifest = load_manifest(manifest_path)
+    published, _ = from_manifest(manifest, environment, now, warn_if_empty=False)
+    key = manifest_key(published.project_name, environment)
+    location = store.describe(key)
+    data = store.read(key)
+    baseline = parse_published(data, location) if data else None
+    changes = diff_published(baseline, published, now.date()) if baseline else []
+
+    consumers: list[UsageReport] = []
+    usage_error: str | None = None
+    if changes:
+        try:
+            consumers = read_usage(store, published.project_name, environment)
+        except XrefError as error:
+            usage_error = str(error)
+    return DiffResult(
+        published=published,
+        baseline=baseline,
+        baseline_location=location,
+        changes=changes,
+        consumers=consumers,
+        usage_error=usage_error,
+    )
+
+
+def impact(store: ManifestStore, project: str, environment: str) -> list[UsageReport]:
+    """Every consumer's latest usage report for `project` in `environment`."""
+    return read_usage(store, project, environment)
 
 
 @dataclass
@@ -64,7 +184,7 @@ def sync(project_dir: Path, config: Config, store: ManifestStore, environment: s
             f"No upstream projects listed under `projects:` in {project_dir / 'xref.yml'}."
         )
 
-    own_name = _own_project_name(project_dir)
+    own_name = own_project_name(project_dir)
     mesh_dir = project_dir / config.mesh_dir
     synced: list[SyncedProject] = []
 
@@ -138,9 +258,7 @@ def _write_package(package_dir: Path, published: PublishedManifest, source: str)
             "generated_at": published.generated_at,
             "published_at": published.published_at,
         }
-        (staging / MARKER_FILE).write_text(
-            yaml.safe_dump(marker, sort_keys=False), encoding="utf-8"
-        )
+        (staging / MARKER_FILE).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
         if package_dir.exists():
             shutil.rmtree(package_dir)
         staging.rename(package_dir)
@@ -165,7 +283,7 @@ def _remove_stale(project_dir: Path, mesh_dir: Path, keep: set[str]) -> list[str
     return [c.name for c in stale]
 
 
-def _own_project_name(project_dir: Path) -> str | None:
+def own_project_name(project_dir: Path) -> str | None:
     path = project_dir / "dbt_project.yml"
     if not path.exists():
         raise XrefError(

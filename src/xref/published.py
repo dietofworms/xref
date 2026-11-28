@@ -63,7 +63,11 @@ class PublishedManifest(BaseModel):
 
 
 def from_manifest(
-    manifest: Manifest, environment: str, now: datetime | None = None
+    manifest: Manifest,
+    environment: str,
+    now: datetime | None = None,
+    *,
+    warn_if_empty: bool = True,
 ) -> tuple[PublishedManifest, list[str]]:
     """Build the published manifest. Returns it with a list of warnings."""
     warnings: list[str] = []
@@ -85,7 +89,7 @@ def from_manifest(
                 deprecation_date=node.deprecation_date,
             )
         )
-    if not models:
+    if not models and warn_if_empty:
         warnings.append(
             f"{manifest.project_name} has no public models; set `access: public` on the models consumers need."
         )
