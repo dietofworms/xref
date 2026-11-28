@@ -291,8 +291,8 @@ def test_same_named_stubs_in_one_query_read_their_own_relations(scenario: Scenar
     compiled = (
         scenario.projects[THIRD] / "target" / "compiled" / THIRD / "models" / "both_dims.sql"
     ).read_text()
-    assert "__dbt__cte__marketing__dim_customers" in compiled
-    assert "__dbt__cte__core_platform__dim_customers" in compiled
+    assert "__dbt__cte__marketing__dim_customers_32f50024" in compiled
+    assert "__dbt__cte__core_platform__dim_customers_cea6218a" in compiled
     assert scenario.query(
         "select source, count(*) from campaigns.both_dims group by source order by source"
     ) == [("core", 5), ("marketing", 1)]

@@ -218,12 +218,22 @@ def _columns(columns: list[PublishedColumn]) -> dict[str, PublishedColumn]:
 
 
 _PUNCTUATION_SPACE = re.compile(r"\s*([(),<>\[\]])\s*")
+# Quoted identifiers and string literals, kept exactly as written.
+_QUOTED = re.compile(r"(\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'|`[^`]*`)")
 
 
 def _type(data_type: str) -> str:
-    # `decimal(12, 2)` and `DECIMAL(12,2)` are the same type; `double precision` keeps its space.
-    spaced = " ".join(data_type.lower().split())
-    return _PUNCTUATION_SPACE.sub(r"\1", spaced)
+    # `decimal(12, 2)` and `DECIMAL(12,2)` are the same type; `double precision` keeps
+    # its space. Inside quotes nothing changes: `STRUCT("a, b" INT)` names field `a, b`.
+    parts = _QUOTED.split(data_type)
+    out: list[str] = []
+    for i, part in enumerate(parts):
+        if i % 2:
+            out.append(part)
+        else:
+            spaced = " ".join(part.lower().split())
+            out.append(_PUNCTUATION_SPACE.sub(r"\1", spaced))
+    return "".join(out)
 
 
 def _label(version: ModelVersion | None) -> str:

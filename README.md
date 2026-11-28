@@ -10,7 +10,7 @@ with one ephemeral stub per public model:
 
 ```sql
 -- .xref/core_platform/models/dim_customers.sql (generated)
-{{ config(materialized='ephemeral', alias='core_platform__dim_customers') }}
+{{ config(materialized='ephemeral', alias='core_platform__dim_customers_cea6218a') }}
 select * from "analytics"."core"."dim_customers"
 ```
 

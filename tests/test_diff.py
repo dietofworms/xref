@@ -175,3 +175,13 @@ def test_becoming_versioned_keeps_refs_by_name_working() -> None:
     new = [_versioned(1, 1, [("id", "integer")])]
     changes = _diff(old, new)
     assert not has_breaking(changes)
+
+
+def test_quoted_field_names_in_types_are_compared_exactly() -> None:
+    old = model_node("orders", columns=[("s", 'STRUCT("a, b" INTEGER)')])
+    renamed = model_node("orders", columns=[("s", 'STRUCT("a,b" INTEGER)')])
+    recased = model_node("orders", columns=[("s", 'STRUCT("A, b" INTEGER)')])
+    respaced = model_node("orders", columns=[("s", 'struct( "a, b"  integer )')])
+    assert has_breaking(_diff([old], [renamed]))
+    assert has_breaking(_diff([old], [recased]))
+    assert _diff([old], [respaced]) == []

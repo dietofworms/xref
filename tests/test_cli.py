@@ -367,3 +367,83 @@ def test_pinned_refs_are_recorded(tmp_path: Path) -> None:
     _run("publish", "--project-dir", str(consumer))
     out = _run("impact", "--project", "core", "--project-dir", str(consumer))
     assert "tiers v1, pinned <- model.consumer.segments" in out
+
+
+def test_sync_leaves_unmarked_folders_that_look_like_leftovers(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    lookalike = consumer / ".xref" / ".cache-20261128"
+    lookalike.mkdir()
+    (lookalike / "data.txt").write_text("not xref's")
+    _run("sync", "--project-dir", str(consumer))
+    assert (lookalike / "data.txt").exists()
+
+
+def test_sync_never_follows_a_symlink_out_of_the_project(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    # An external folder that looks like an xref package, linked into the mesh dir.
+    external = tmp_path / "elsewhere" / "shared"
+    shutil.copytree(consumer / ".xref" / "core", external)
+    (consumer / ".xref" / "shared").symlink_to(external, target_is_directory=True)
+    _run("sync", "--project-dir", str(consumer))
+    assert (external / ".xref.json").exists()
+
+
+def test_sync_refuses_a_mesh_dir_inside_an_old_package(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    (consumer / "xref.yml").write_text(
+        f"store: {store}\nprojects: [core]\nmesh_dir: .xref/core/mesh\n"
+    )
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    assert result.exit_code == 1, result.output
+    assert "overlaps the old package at .xref/core" in result.output
+    # Nothing was written or deleted.
+    assert (consumer / ".xref" / "core" / ".xref.json").exists()
+    assert not (consumer / ".xref" / "core" / "mesh").exists()
+
+
+def test_explicit_empty_projects_keeps_syncing(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    (consumer / "xref.yml").write_text(f"store: {store}\nprojects: []\n")
+    assert "Removed stub package for core" in _run("sync", "--project-dir", str(consumer))
+    _run("sync", "--project-dir", str(consumer))  # still fine with nothing left
+    # Leaving `projects` out altogether is still a mistake worth reporting.
+    (consumer / "xref.yml").write_text(f"store: {store}\n")
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    assert result.exit_code == 1
+    assert "No upstream projects listed" in result.output
+
+
+def test_interrupt_after_moving_the_old_package_aside_restores_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    package = consumer / ".xref" / "core"
+    real_rename = Path.rename
+
+    def interrupt_after_backup(self: Path, target: Path) -> Path:
+        moved = real_rename(self, target)
+        if self == package:
+            raise KeyboardInterrupt
+        return moved
+
+    monkeypatch.setattr(Path, "rename", interrupt_after_backup)
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    monkeypatch.undo()
+    assert result.exit_code != 0
+    assert (package / ".xref.json").exists()
+    assert sorted(p.name for p in package.parent.iterdir()) == ["core"]

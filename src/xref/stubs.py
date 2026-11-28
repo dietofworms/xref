@@ -10,6 +10,7 @@ ephemeral models).
 
 from __future__ import annotations
 
+import hashlib
 import re
 from itertools import groupby
 from pathlib import PurePosixPath
@@ -64,8 +65,11 @@ def cte_alias(project: str, model: PublishedModel) -> str:
     """dbt names an ephemeral model's CTE `__dbt__cte__<alias>`, without the package. Two
     upstreams with a model of the same name (or a consumer model and a stub) would share
     one CTE in a query that refs both, and dbt would silently read the first for both.
-    Prefixing the alias with the project keeps them apart."""
-    return _NOT_IDENTIFIER.sub("_", f"{project}__{model.file_stem}")
+    Prefixing the alias with the project keeps them apart. The readable part alone can
+    collide (project `a` + model `b__c` and project `a__b` + model `c`), so a short
+    digest of the separate parts makes it unique."""
+    digest = hashlib.sha256(f"{project}\0{model.file_stem}".encode()).hexdigest()[:8]
+    return _NOT_IDENTIFIER.sub("_", f"{project}__{model.file_stem}_{digest}")
 
 
 def _yaml_entry(name: str, versions: list[PublishedModel]) -> dict[str, Any]:

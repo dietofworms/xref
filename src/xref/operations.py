@@ -194,8 +194,10 @@ def sync(project_dir: Path, config: Config, store: ManifestStore, environment: s
     mesh_dir = project_dir / config.mesh_dir
     if not config.projects:
         # The last upstream was removed: clean up its package rather than refuse.
-        removed, relocated = _remove_stale(project_dir, mesh_dir, set())
-        if removed or relocated:
+        # An explicit `projects: []` keeps succeeding once there is nothing left.
+        stale = _stale_packages(project_dir, mesh_dir, set())
+        removed, relocated = _remove_stale(project_dir, stale, set())
+        if removed or relocated or "projects" in config.model_fields_set:
             return SyncResult(
                 projects=[],
                 packages_file=None,
@@ -228,11 +230,24 @@ def sync(project_dir: Path, config: Config, store: ManifestStore, environment: s
             SyncedProject(published=published, source=source, package_dir=mesh_dir / upstream.name)
         )
 
+    rel_paths = [p.package_dir.relative_to(project_dir).as_posix() for p in synced]
+    keep = set(rel_paths)
+    stale = _stale_packages(project_dir, mesh_dir, keep)
+    for rel, old in stale:
+        for project in synced:
+            new = project.package_dir.resolve()
+            if new.is_relative_to(old) or old.is_relative_to(new):
+                raise XrefError(
+                    f"The stub package for {project.published.project_name} would go in "
+                    f"{project.package_dir.relative_to(project_dir).as_posix()}, which overlaps "
+                    f"the old package at {rel}. Pick a mesh_dir outside it, or delete {rel} "
+                    "and its packages entry first."
+                )
+
     for project in synced:
         _write_package(project.package_dir, project.published, project.source)
 
-    rel_paths = [p.package_dir.relative_to(project_dir).as_posix() for p in synced]
-    removed, relocated = _remove_stale(project_dir, mesh_dir, set(rel_paths))
+    removed, relocated = _remove_stale(project_dir, stale, keep)
     packages_path, added = ensure_local_packages(project_dir, rel_paths)
     return SyncResult(
         projects=synced,
@@ -271,10 +286,8 @@ def _write_package(package_dir: Path, published: PublishedManifest, source: str)
     # never leaves a half-written package behind.
     staging = Path(tempfile.mkdtemp(dir=package_dir.parent, prefix=f".{package_dir.name}-"))
     try:
-        for rel, content in render_stub_package(published).items():
-            target = staging / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+        # The marker goes first: a staging folder left by a killed sync is then
+        # recognisably xref's, and the next sync can clear it.
         marker: dict[str, Any] = {
             "source": source,
             "environment": published.environment,
@@ -282,6 +295,10 @@ def _write_package(package_dir: Path, published: PublishedManifest, source: str)
             "published_at": published.published_at,
         }
         (staging / MARKER_FILE).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
+        for rel, content in render_stub_package(published).items():
+            target = staging / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
         _swap_into_place(staging, package_dir)
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
@@ -296,11 +313,12 @@ def _swap_into_place(staging: Path, package_dir: Path) -> None:
         return
     backup = Path(tempfile.mkdtemp(dir=package_dir.parent, prefix=f".{package_dir.name}.old-"))
     backup.rmdir()
-    package_dir.rename(backup)
     try:
+        package_dir.rename(backup)
         staging.rename(package_dir)
     except BaseException:
-        backup.rename(package_dir)
+        if backup.exists() and not package_dir.exists():
+            backup.rename(package_dir)
         raise
     shutil.rmtree(backup, ignore_errors=True)
 
@@ -309,38 +327,48 @@ def _swap_into_place(staging: Path, package_dir: Path) -> None:
 _LEFTOVER = re.compile(r"^\.[A-Za-z_][A-Za-z0-9_]*(\.old)?-[a-z0-9_]{8}$")
 
 
-def _remove_stale(project_dir: Path, mesh_dir: Path, keep: set[str]) -> tuple[list[str], list[str]]:
-    """Delete xref stub packages that are not in `keep` (paths relative to the project),
-    and their packages entries.
+def _stale_packages(project_dir: Path, mesh_dir: Path, keep: set[str]) -> list[tuple[str, Path]]:
+    """xref stub packages not in `keep` (paths relative to the project), as
+    (path as written in packages, resolved folder).
 
     Looks in `mesh_dir` and at every `local:` entry in the packages file, so a
-    package left under an old `mesh_dir` goes too; otherwise dbt deps would see
-    two packages with the same name. Returns (upstream names dropped from
-    xref.yml, old package paths moved by a `mesh_dir` change).
+    package left under an old `mesh_dir` is found too; otherwise dbt deps would
+    see two packages with the same name. Only folders inside the project that
+    carry xref's marker count, so a symlink out of the project or a folder xref
+    did not write is never touched. Also clears leftovers of a killed sync.
     """
     root = project_dir.resolve()
+
+    def owned(path: Path) -> bool:
+        return path.is_relative_to(root) and path != root and (path / MARKER_FILE).is_file()
+
     # Resolved folder -> its path relative to the project, as written in packages.
     candidates: dict[Path, str] = {}
     for rel in local_package_paths(project_dir):
-        resolved = (project_dir / rel).resolve()
-        if resolved.is_relative_to(root) and resolved != root:
-            candidates[resolved] = rel
+        candidates[(project_dir / rel).resolve()] = rel
     if mesh_dir.exists():
         for child in mesh_dir.iterdir():
-            if not child.is_dir():
+            if child.is_symlink() or not child.is_dir():
                 continue
+            resolved = child.resolve()
             # A sync killed outright (SIGKILL, power loss) can leave its staging or
-            # backup folder behind. Neither is in packages.yml, so just clear it away.
+            # backup folder behind. Neither is in packages.yml; clear it if it is ours.
             if _LEFTOVER.match(child.name):
-                shutil.rmtree(child, ignore_errors=True)
+                if owned(resolved):
+                    shutil.rmtree(resolved, ignore_errors=True)
                 continue
-            candidates.setdefault(child.resolve(), child.relative_to(project_dir).as_posix())
+            candidates.setdefault(resolved, child.relative_to(project_dir).as_posix())
     keep_resolved = {(project_dir / k).resolve() for k in keep}
-    stale = sorted(
-        (rel, path)
-        for path, rel in candidates.items()
-        if path not in keep_resolved and (path / MARKER_FILE).exists()
+    return sorted(
+        (rel, path) for path, rel in candidates.items() if path not in keep_resolved and owned(path)
     )
+
+
+def _remove_stale(
+    project_dir: Path, stale: list[tuple[str, Path]], keep: set[str]
+) -> tuple[list[str], list[str]]:
+    """Delete stale packages and their packages entries. Returns (upstream names
+    dropped from xref.yml, old package paths moved by a `mesh_dir` change)."""
     # Remove the packages entries first: if that fails, the folders stay and dbt deps still works.
     remove_local_packages(project_dir, [rel for rel, _ in stale])
     for _, path in stale:
