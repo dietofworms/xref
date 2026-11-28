@@ -33,7 +33,7 @@ def test_stub_package_for_real_manifest(producer_manifest_path: Path) -> None:
     assert yaml.safe_load(files[PurePosixPath("dbt_project.yml")])["name"] == "producer"
 
     sql = files[PurePosixPath("models/dim_customers.sql")]
-    assert "{{ config(materialized='ephemeral') }}" in sql
+    assert "{{ config(materialized='ephemeral', alias='producer__dim_customers') }}" in sql
     assert sql.endswith('select * from "warehouse"."core"."dim_customers"\n')
 
     models = yaml.safe_load(files[MODELS_YAML])["models"]
@@ -121,3 +121,22 @@ def test_braces_in_descriptions_are_not_evaluated() -> None:
     (model,) = entry["models"]
     assert model["description"] == "{% raw %}Use {{ var }} literally{% endraw %}"
     assert model["columns"][0]["description"] == "{% raw %}{% not jinja %}{% endraw %}"
+
+
+def test_stub_aliases_are_unique_across_projects_and_versions() -> None:
+    # dbt names ephemeral CTEs after the alias alone, so same-named models from two
+    # upstreams must get different aliases, and versions must give valid identifiers.
+    core = _publish(manifest_dict(model_node("dim"), project="core"))
+    sales = _publish(
+        manifest_dict(
+            model_node("dim", project="sales"),
+            model_node("fv", project="sales", version="1.5", latest_version=2),
+            model_node("fv", project="sales", version=2, latest_version=2),
+            project="sales",
+        )
+    )
+    assert "alias='core__dim'" in render_stub_package(core)[PurePosixPath("models/dim.sql")]
+    files = render_stub_package(sales)
+    assert "alias='sales__dim'" in files[PurePosixPath("models/dim.sql")]
+    assert "alias='sales__fv_v1_5'" in files[PurePosixPath("models/fv_v1.5.sql")]
+    assert "alias='sales__fv_v2'" in files[PurePosixPath("models/fv_v2.sql")]

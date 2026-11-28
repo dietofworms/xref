@@ -10,6 +10,7 @@ ephemeral models).
 
 from __future__ import annotations
 
+import re
 from itertools import groupby
 from pathlib import PurePosixPath
 from typing import Any
@@ -19,6 +20,7 @@ import yaml
 from xref.published import PublishedManifest, PublishedModel
 
 MODELS_YAML = PurePosixPath("models/_xref_models.yml")
+_NOT_IDENTIFIER = re.compile(r"\W", re.ASCII)
 
 
 def render_stub_package(published: PublishedManifest) -> dict[PurePosixPath, str]:
@@ -43,16 +45,27 @@ def render_stub_package(published: PublishedManifest) -> dict[PurePosixPath, str
     for name, group in groupby(published.models, key=lambda m: m.name):
         versions = list(group)
         for model in versions:
-            files[PurePosixPath("models") / f"{model.file_stem}.sql"] = _sql(model, header)
+            files[PurePosixPath("models") / f"{model.file_stem}.sql"] = _sql(
+                model, published.project_name, header
+            )
         entries.append(_yaml_entry(name, versions))
 
     files[MODELS_YAML] = header + _dump({"models": entries})
     return files
 
 
-def _sql(model: PublishedModel, header: str) -> str:
+def _sql(model: PublishedModel, project: str, header: str) -> str:
     comment = "".join(f"-- {line.removeprefix('# ')}\n" for line in header.splitlines())
-    return f"{comment}{{{{ config(materialized='ephemeral') }}}}\nselect * from {model.relation_name}\n"
+    config = f"materialized='ephemeral', alias='{cte_alias(project, model)}'"
+    return f"{comment}{{{{ config({config}) }}}}\nselect * from {model.relation_name}\n"
+
+
+def cte_alias(project: str, model: PublishedModel) -> str:
+    """dbt names an ephemeral model's CTE `__dbt__cte__<alias>`, without the package. Two
+    upstreams with a model of the same name (or a consumer model and a stub) would share
+    one CTE in a query that refs both, and dbt would silently read the first for both.
+    Prefixing the alias with the project keeps them apart."""
+    return _NOT_IDENTIFIER.sub("_", f"{project}__{model.file_stem}")
 
 
 def _yaml_entry(name: str, versions: list[PublishedModel]) -> dict[str, Any]:
