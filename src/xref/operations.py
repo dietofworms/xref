@@ -193,11 +193,11 @@ class SyncResult:
 def sync(project_dir: Path, config: Config, store: ManifestStore, environment: str) -> SyncResult:
     mesh_dir = project_dir / config.mesh_dir
     if not config.projects:
-        # The last upstream was removed: clean up its package rather than refuse.
-        # An explicit `projects: []` keeps succeeding once there is nothing left.
-        stale = _stale_packages(project_dir, mesh_dir, set())
-        removed, relocated = _remove_stale(project_dir, stale, set())
-        if removed or relocated or "projects" in config.model_fields_set:
+        # Only an explicit `projects: []` removes every upstream. A missing
+        # `projects:` is more likely a broken xref.yml, so refuse before deleting.
+        if "projects" in config.model_fields_set:
+            stale = _stale_packages(project_dir, mesh_dir, set())
+            removed, relocated = _remove_stale(project_dir, stale, set())
             return SyncResult(
                 projects=[],
                 packages_file=None,
@@ -324,7 +324,7 @@ def _swap_into_place(staging: Path, package_dir: Path) -> None:
 
 
 # `.<project>-<random>` (staging) and `.<project>.old-<random>` (backup), from tempfile.mkdtemp.
-_LEFTOVER = re.compile(r"^\.[A-Za-z_][A-Za-z0-9_]*(\.old)?-[a-z0-9_]{8}$")
+_LEFTOVER = re.compile(r"^\.(?P<name>[A-Za-z_][A-Za-z0-9_]*)(?P<old>\.old)?-[a-z0-9_]{8}$")
 
 
 def _stale_packages(project_dir: Path, mesh_dir: Path, keep: set[str]) -> list[tuple[str, Path]]:
@@ -347,16 +347,25 @@ def _stale_packages(project_dir: Path, mesh_dir: Path, keep: set[str]) -> list[t
     for rel in local_package_paths(project_dir):
         candidates[(project_dir / rel).resolve()] = rel
     if mesh_dir.exists():
-        for child in mesh_dir.iterdir():
+        for child in sorted(mesh_dir.iterdir()):  # a snapshot: restoring renames inside
             if child.is_symlink() or not child.is_dir():
                 continue
             resolved = child.resolve()
             # A sync killed outright (SIGKILL, power loss) can leave its staging or
-            # backup folder behind. Neither is in packages.yml; clear it if it is ours.
-            if _LEFTOVER.match(child.name):
+            # backup folder behind. Neither is in packages.yml. A backup whose package
+            # is missing is the last good copy, so put it back; otherwise clear it.
+            leftover = _LEFTOVER.match(child.name)
+            if leftover:
                 if owned(resolved):
-                    shutil.rmtree(resolved, ignore_errors=True)
-                continue
+                    original = mesh_dir / leftover.group("name")
+                    if leftover.group("old") and not original.exists():
+                        resolved.rename(original)
+                        child, resolved = original, original.resolve()
+                    else:
+                        shutil.rmtree(resolved, ignore_errors=True)
+                        continue
+                else:
+                    continue
             candidates.setdefault(resolved, child.relative_to(project_dir).as_posix())
     keep_resolved = {(project_dir / k).resolve() for k in keep}
     return sorted(

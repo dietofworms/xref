@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import json
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
 from typer.testing import CliRunner
 
 from tests.conftest import manifest_dict, model_node, write_manifest
+from xref import operations
 from xref.cli import app
 
 runner = CliRunner()
@@ -447,3 +448,49 @@ def test_interrupt_after_moving_the_old_package_aside_restores_it(
     assert result.exit_code != 0
     assert (package / ".xref.json").exists()
     assert sorted(p.name for p in package.parent.iterdir()) == ["core"]
+
+
+def test_omitted_projects_never_deletes_synced_packages(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    (consumer / "xref.yml").write_text(f"store: {store}\n")
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    assert result.exit_code == 1
+    assert (consumer / ".xref" / "core" / ".xref.json").exists()
+    assert ".xref/core" in (consumer / "packages.yml").read_text()
+
+
+def test_sync_restores_a_backup_left_by_a_killed_swap(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    mesh = consumer / ".xref"
+    # Killed between the renames: the package is only in its backup.
+    (mesh / "core").rename(mesh / ".core.old-abcd1234")
+    _run("sync", "--project-dir", str(consumer))
+    assert sorted(p.name for p in mesh.iterdir()) == ["core"]
+    assert (mesh / "core" / ".xref.json").exists()
+
+
+def test_backup_is_kept_when_the_replacement_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    mesh = consumer / ".xref"
+    (mesh / "core").rename(mesh / ".core.old-abcd1234")
+
+    def fail(*_: object) -> dict[PurePosixPath, str]:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(operations, "render_stub_package", fail)
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    monkeypatch.undo()
+    assert result.exit_code != 0
+    # The backup went back into place before the failed write, so a good package remains.
+    assert (mesh / "core" / ".xref.json").exists()
