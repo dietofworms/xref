@@ -236,6 +236,54 @@ def test_diff_with_nothing_published(tmp_path: Path) -> None:
     assert "Nothing published for core" in out
 
 
+def test_diff_fails_on_an_empty_published_manifest(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    producer = _producer(tmp_path)
+    _run("publish", "--project-dir", str(producer), "--store", str(store))
+    (store / "core" / "prod" / "manifest.json").write_bytes(b"")
+    result = runner.invoke(app, ["diff", "--project-dir", str(producer), "--store", str(store)])
+    assert result.exit_code == 1
+    assert "is not a manifest xref can read" in result.output
+
+
+def test_failed_swap_keeps_the_old_package(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    package = consumer / ".xref" / "core"
+    before = {p.relative_to(package): p.read_bytes() for p in package.rglob("*") if p.is_file()}
+
+    real_rename = Path.rename
+
+    def fail_into_place(self: Path, target: Path) -> Path:
+        if self.name.startswith(".core-") and Path(target) == package:
+            raise OSError("disk full")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail_into_place)
+    result = runner.invoke(app, ["sync", "--project-dir", str(consumer)])
+    monkeypatch.undo()
+    assert result.exit_code != 0
+    after = {p.relative_to(package): p.read_bytes() for p in package.rglob("*") if p.is_file()}
+    assert after == before
+    assert sorted(p.name for p in package.parent.iterdir()) == ["core"]
+
+
+def test_sync_clears_leftover_staging_folders_quietly(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    _run("publish", "--project-dir", str(_producer(tmp_path)), "--store", str(store))
+    consumer = _consumer(tmp_path, f"store: {store}\nprojects: [core]\n")
+    _run("sync", "--project-dir", str(consumer))
+    mesh = consumer / ".xref"
+    shutil.copytree(mesh / "core", mesh / ".core-abcd1234")
+    shutil.copytree(mesh / "core", mesh / ".core.old-x_y_z123")
+    (mesh / ".keep-me").mkdir()
+    out = _run("sync", "--project-dir", str(consumer))
+    assert "Removed" not in out
+    assert sorted(p.name for p in mesh.iterdir()) == [".keep-me", "core"]
+
+
 def test_consumer_usage_flows_into_impact_and_diff(tmp_path: Path) -> None:
     store = tmp_path / "store"
     producer = _producer(tmp_path)
