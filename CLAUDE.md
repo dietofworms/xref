@@ -25,7 +25,12 @@ uv run ruff format --check . && uv run ruff check . && uv run pyright && uv run 
 ```
 
 `pytest -m dbt` runs real dbt builds against DuckDB; dbt v2 downloads its
-DuckDB driver from public.cdn.getdbt.com on first use.
+DuckDB driver from public.cdn.getdbt.com on first use. Without access to that
+CDN, run `eval "$(scripts/duckdb-adbc-env.sh)"` first to use the driver in the
+`duckdb` Python package (dbt-oss only).
+
+`tests/scenario/` is a real two-project mesh (marketing refs core_platform);
+`tests/scenario/harness.py` drives it. Add end-to-end tests there.
 
 ## Layout
 

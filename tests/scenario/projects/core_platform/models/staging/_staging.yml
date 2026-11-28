@@ -1,0 +1,5 @@
+models:
+  - name: stg_customers
+    description: Customers from the raw seed, typed and cleaned.
+  - name: stg_orders
+    description: Orders from the raw seed, typed.

@@ -1,0 +1,14 @@
+name: core_platform
+version: "1.0.0"
+profile: core_platform
+
+model-paths: ["models"]
+seed-paths: ["seeds"]
+
+seeds:
+  core_platform:
+    +schema: raw
+
+models:
+  core_platform:
+    +materialized: table

@@ -1,0 +1,82 @@
+models:
+  - name: dim_customers
+    description: One row per customer with order totals.
+    config:
+      access: public
+      contract:
+        enforced: true
+    columns:
+      - name: customer_id
+        description: Primary key.
+        data_type: integer
+        constraints:
+          - type: not_null
+        data_tests:
+          - unique
+          - not_null
+      - name: first_name
+        data_type: varchar
+      - name: last_name
+        data_type: varchar
+      - name: email
+        data_type: varchar
+      - name: signup_date
+        data_type: date
+      - name: order_count
+        description: All orders, any status.
+        data_type: bigint
+      - name: lifetime_value
+        description: Sum of completed order amounts.
+        data_type: decimal(12, 2)
+
+  - name: fct_orders
+    description: One row per order.
+    config:
+      access: public
+    columns:
+      - name: order_id
+        description: Primary key.
+        data_type: integer
+        data_tests:
+          - unique
+          - not_null
+      - name: customer_id
+        data_type: integer
+      - name: order_date
+        data_type: date
+      - name: status
+        data_type: varchar
+      - name: amount
+        data_type: decimal(10, 2)
+      - name: is_completed
+        data_type: boolean
+
+  - name: customer_tiers
+    description: Customer tier assignment.
+    latest_version: 2
+    config:
+      access: public
+    columns:
+      - name: customer_id
+        data_type: integer
+      - name: tier
+        data_type: varchar
+    versions:
+      - v: 1
+        deprecation_date: 2027-06-30
+      - v: 2
+
+  - name: orders_daily
+    description: Orders and revenue per day (a view).
+    config:
+      access: public
+    columns:
+      - name: order_date
+        data_type: date
+      - name: order_count
+        data_type: bigint
+      - name: revenue
+        data_type: decimal(38, 2)
+
+  - name: int_order_totals
+    description: Internal; not for other projects.

@@ -1,0 +1,20 @@
+models:
+  - name: customer_segments
+    description: Marketing segments over core_platform customers.
+    config:
+      access: public
+    columns:
+      - name: customer_id
+        data_type: integer
+      - name: segment
+        data_type: varchar
+
+exposures:
+  - name: churn_dashboard
+    type: dashboard
+    owner:
+      name: Marketing
+      email: marketing@example.com
+    depends_on:
+      - ref('customer_segments')
+      - ref('core_platform', 'dim_customers')
