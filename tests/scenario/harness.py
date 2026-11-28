@@ -6,7 +6,7 @@ would run in CI: `dbt build`, `xref publish`, `xref sync`, `dbt deps`, and
 assert on command output, generated files, the store and warehouse contents.
 
 dbt comes from $XREF_DBT (for example `uvx --from dbt==2.0.11 dbt`), else the
-`dbt` on PATH or beside the test interpreter. See CONTRIBUTING.md for running
+`dbt` on PATH or beside the test interpreter. See CLAUDE.md for running
 dbt v2's DuckDB driver without network access.
 """
 

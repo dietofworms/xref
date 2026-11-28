@@ -225,6 +225,8 @@ def _print_diff(result: DiffResult) -> None:
         typer.echo("Other changes:")
         for change in other:
             typer.echo(f"  {change.target}: {change.message}")
+    for warning in result.usage_warnings:
+        typer.secho(f"Warning: {warning}", fg=typer.colors.YELLOW, err=True)
     if result.usage_error:
         typer.secho(
             f"Warning: could not read consumer usage: {result.usage_error}",
@@ -267,9 +269,11 @@ def impact_command(
             raise XrefError("Could not read the project name; pass --project.")
         source = open_store(_store_url(store, config.store), base_dir=project_dir)
         environment = _environment(env)
-        reports = impact(source, name, environment)
+        reports, warnings = impact(source, name, environment)
     except XrefError as error:
         raise _fail(error) from None
+    for warning in warnings:
+        typer.secho(f"Warning: {warning}", fg=typer.colors.YELLOW, err=True)
 
     subject = f"{name}.{model}" if model else name
     shown = 0

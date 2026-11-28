@@ -12,6 +12,7 @@ Usage is model-level: xref records that `customer_segments` refs
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -127,22 +128,47 @@ def build_usage(
     )
 
 
-def read_usage(store: ManifestStore, upstream: str, upstream_environment: str) -> list[UsageReport]:
-    """Every consumer's report for one upstream environment. Unreadable reports are skipped."""
+def read_usage(
+    store: ManifestStore, upstream: str, upstream_environment: str
+) -> tuple[list[UsageReport], list[str]]:
+    """Every consumer's report for one upstream environment, with a warning for each
+    report that could not be read. Unreadable reports are skipped, not fatal."""
     reports: list[UsageReport] = []
+    warnings: list[str] = []
     for key in store.list(consumers_prefix(upstream, upstream_environment)):
         if not key.endswith(".json"):
             continue
         data = store.read(key)
         if data is None:
             continue
+        location = store.describe(key)
+        newer = _newer_format(data)
+        if newer is not None:
+            warnings.append(
+                f"Skipped {location}: written by a newer xref (usage format {newer}). "
+                "Upgrade xref to read it."
+            )
+            continue
         try:
             report = UsageReport.model_validate_json(data)
-        except ValueError:
-            continue  # a newer format or a stray file; not ours to fail on
+        except ValueError as exc:
+            first = str(exc).splitlines()[0]
+            warnings.append(f"Skipped {location}: not a usage report xref can read ({first}).")
+            continue
         if report.models:
             reports.append(report)
-    return sorted(reports, key=lambda r: (r.consumer, r.consumer_environment))
+    return sorted(reports, key=lambda r: (r.consumer, r.consumer_environment)), warnings
+
+
+def _newer_format(data: bytes) -> int | None:
+    try:
+        raw = as_mapping(json.loads(data))
+    except ValueError:
+        return None
+    version = raw.get("format_version") if raw is not None else None
+    if isinstance(version, int) and not isinstance(version, bool) and version > FORMAT_VERSION:
+        return version
+    return None
 
 
 def _parse_model_id(unique_id: str, upstream: str) -> tuple[str, ModelVersion | None] | None:

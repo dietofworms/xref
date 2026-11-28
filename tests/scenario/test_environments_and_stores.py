@@ -275,9 +275,10 @@ def test_impact_after_consumer_drops_its_only_upstream(scenario: Scenario) -> No
         scenario.remove(CONSUMER, f"models/{model}.sql")
     scenario.remove(CONSUMER, "models/_models.yml")
     scenario.write(CONSUMER, "xref.yml", f"store: {scenario.store}\nprojects: []\n")
-    # sync refuses to run without upstreams, so it cannot clean the stub package either.
-    refused = scenario.xref(CONSUMER, "sync", code=1)
-    assert "No upstream projects listed" in refused.output
+    # sync cleans up the stub package; it does not retract the usage report.
+    cleaned = scenario.xref(CONSUMER, "sync")
+    assert "Removed stub package for core_platform" in cleaned.output
+    scenario.dbt(CONSUMER, "deps")
     scenario.dbt(CONSUMER, "build")
     scenario.xref(CONSUMER, "publish")
 
@@ -287,11 +288,6 @@ def test_impact_after_consumer_drops_its_only_upstream(scenario: Scenario) -> No
     assert scenario.usage()["models"] != []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: removing the last upstream from xref.yml leaves its stub package and "
-    "packages entry; sync refuses to run with no projects",
-)
 def test_removing_the_last_upstream_cleans_its_package(scenario: Scenario) -> None:
     scenario.full_cycle()
     for model in ("customer_segments", "daily_revenue", "tier_migration"):

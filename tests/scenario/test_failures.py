@@ -211,11 +211,6 @@ def corrupt_usage(scenario: Scenario, content: bytes) -> None:
     path.write_bytes(content)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: an unreadable usage report is skipped silently, so impact and diff "
-    "report no consumers with no warning",
-)
 def test_corrupt_usage_report_is_reported(scenario: Scenario) -> None:
     scenario.full_cycle()
     corrupt_usage(scenario, b'{"format_version": 1, "consumer": "mark')
@@ -223,11 +218,6 @@ def test_corrupt_usage_report_is_reported(scenario: Scenario) -> None:
     assert "consumers/marketing/prod.json" in result.output
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a usage report from a newer xref is skipped silently instead of "
-    "asking the producer to upgrade xref",
-)
 def test_usage_report_from_newer_xref_is_reported(scenario: Scenario) -> None:
     scenario.full_cycle()
     report = scenario.usage()

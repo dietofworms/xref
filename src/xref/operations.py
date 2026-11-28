@@ -109,6 +109,8 @@ class DiffResult:
     consumers: list[UsageReport]
     usage_error: str | None = None
     """Set when consumer usage could not be read (for example, no list permission)."""
+    usage_warnings: list[str] = field(default_factory=list[str])
+    """Consumer reports that were skipped, and why."""
 
     def affected(self, change: Change) -> list[Affected]:
         found: list[Affected] = []
@@ -144,10 +146,11 @@ def diff(
     changes = diff_published(baseline, published, now.date()) if baseline else []
 
     consumers: list[UsageReport] = []
+    usage_warnings: list[str] = []
     usage_error: str | None = None
     if changes:
         try:
-            consumers = read_usage(store, published.project_name, environment)
+            consumers, usage_warnings = read_usage(store, published.project_name, environment)
         except XrefError as error:
             usage_error = str(error)
     return DiffResult(
@@ -157,11 +160,15 @@ def diff(
         changes=changes,
         consumers=consumers,
         usage_error=usage_error,
+        usage_warnings=usage_warnings,
     )
 
 
-def impact(store: ManifestStore, project: str, environment: str) -> list[UsageReport]:
-    """Every consumer's latest usage report for `project` in `environment`."""
+def impact(
+    store: ManifestStore, project: str, environment: str
+) -> tuple[list[UsageReport], list[str]]:
+    """Every consumer's latest usage report for `project` in `environment`, with
+    warnings for reports that could not be read."""
     return read_usage(store, project, environment)
 
 
@@ -184,13 +191,23 @@ class SyncResult:
 
 
 def sync(project_dir: Path, config: Config, store: ManifestStore, environment: str) -> SyncResult:
+    mesh_dir = project_dir / config.mesh_dir
     if not config.projects:
+        # The last upstream was removed: clean up its package rather than refuse.
+        removed, relocated = _remove_stale(project_dir, mesh_dir, set())
+        if removed or relocated:
+            return SyncResult(
+                projects=[],
+                packages_file=None,
+                packages_added=[],
+                removed=removed,
+                relocated=relocated,
+            )
         raise XrefError(
             f"No upstream projects listed under `projects:` in {project_dir / 'xref.yml'}."
         )
 
     own_name = own_project_name(project_dir)
-    mesh_dir = project_dir / config.mesh_dir
     synced: list[SyncedProject] = []
 
     # Fetch every upstream before writing anything, so one missing manifest
